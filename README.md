@@ -74,7 +74,7 @@ Adopt one block or all four. Each block ships as a standalone `.mjs` script with
 | [`01-anti-weed`](blocks/01-anti-weed/) | `$0` | `<2s` | Rejects `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, raw SQL template interpolation, LLM excuse comments, and oversized PRs (`>250` lines) | Copy [`workflow.example.yml`](blocks/01-anti-weed/workflow.example.yml) |
 | [`02-untouchable-tests`](blocks/02-untouchable-tests/) | `$0` | `<1s` | Rejects deleted test files, `.skip`/`.only` calls, net removed assertions, and edits to existing tests during bugfixes (exempts pure additive `import` expansions) | Copy [`workflow.example.yml`](blocks/02-untouchable-tests/workflow.example.yml) |
 | [`03-risk-router`](blocks/03-risk-router/) | `$0` | `<1s` | Classifies PRs into `tier0_low`, `tier1_standard`, or `tier2_critical` (2 reviewers required, auto-merge disabled) via `.governance/risk-rules.json` | Copy [`workflow.example.yml`](blocks/03-risk-router/workflow.example.yml) |
-| [`04-hybrid-judge-cascade`](blocks/04-hybrid-judge-cascade/) | `$0.0023` -> `$0.0115` | `~6s` | Skips `<40`-line trivial diffs, runs `Gemini Hydrogen` first, escalates to `Claude Sonnet 5.5` on failure or critical risk, enforces Cross-Family Guard, a 5-nit cap, fail-closed policy, and direct Gemini/Anthropic APIs | Copy [`workflow.example.yml`](blocks/04-hybrid-judge-cascade/workflow.example.yml) |
+| [`04-hybrid-judge-cascade`](blocks/04-hybrid-judge-cascade/) | `$0.0080` -> `$0.0115` | `~8–9s` | Skips `<40`-line trivial diffs, runs `Gemini Helium` (`gemini-helium`) first, escalates to `Claude Sonnet 5.5` (`claude-sonnet-5-5`) on failure or critical risk, enforces Cross-Family Guard, a 5-nit cap, fail-closed policy, and direct Gemini/Anthropic APIs | Copy [`workflow.example.yml`](blocks/04-hybrid-judge-cascade/workflow.example.yml) |
 
 ### 2-Minute GitHub Actions Install
 
@@ -111,7 +111,7 @@ Adopt one block or all four. Each block ships as a standalone `.mjs` script with
 
 ### 1. Blind `N=3` Pilot on `better-auth/better-auth`
 
-We ran an honest `N=3` blind pilot against three historical bugfix PRs (`#13485`, `#13492`, `#13493`) from [`better-auth/better-auth`](https://github.com/better-auth/better-auth) with official human regression tests hidden until final scoring. Full methodology and structured outputs live in [`benchmarks/better-auth/README.md`](benchmarks/better-auth/README.md).
+We ran an honest `N=3` blind pilot against three historical bugfix PRs (`#13485`, `#13492`, `#13493`) from [`better-auth/better-auth`](https://github.com/better-auth/better-auth) with official human regression tests hidden until final scoring. Note: this historical pilot ran on `Gemini Hydrogen` before the default Level 1 Judge upgraded to `Gemini Helium`. Full methodology and structured outputs live in [`benchmarks/better-auth/README.md`](benchmarks/better-auth/README.md).
 
 | PR | Domain | Internal CI | Guardrails (`$0`) | Hybrid Judge | Hidden Oracle | Diff | Judge Cost | Total Est. Cost |
 |---|---|---:|---:|---|---|---:|---:|---:|
@@ -127,17 +127,19 @@ Key takeaways from the pilot:
 - **Fail-closed escalation prevents silent blind spots:** On `#13493`, `RiskRouter` flagged `captcha/` as `tier2_critical`, but an empty Level 2 response fell back to Level 1 in the prototype. Block 04 enforces fail-closed behavior (`pass: false`, `score: 0`) so a missing senior verdict never merges a critical PR.
 - **Anti-leakage hygiene:** In the initial dry run, the coding agent spotted `pr-13493` in its checkout path and called `webfetch` on GitHub PR URLs. We discarded tainted runs, disabled web tools, moved checkouts to opaque paths, and verified `0` leakage calls across all 3 final runs.
 
-### 2. 5-Model Adversarial Judge Benchmark (4 Seeded Bugs)
+### 2. Adversarial Judge Benchmark (4 Seeded Bugs)
 
-We evaluated five judge models against four seeded production bugs (race condition, SQL injection, silent error swallowing, and broken auth boundary) using the same clean-context rubric:
+We evaluated six judge models (including `Gemini Helium` at `LOW` and default thinking budgets) against four seeded production bugs (race condition, SQL injection, silent error swallowing, and broken auth boundary) using the same clean-context rubric:
 
-| Judge Model | Bugs Caught | Cost per PR | Relative Cost vs. Opus | Role in Block 04 Cascade |
-|---|---:|---:|---:|---|
-| **Gemini Hydrogen** | **4/4** | **`$0.0023`** | **36.5x cheaper** | Level 1 default judge |
-| **Claude Sonnet 5.5** | **4/4** | **`$0.0115`** | **7.3x cheaper** | Level 2 senior escalation |
-| Gemini Neon | 4/4 | `$0.0184` | 4.6x cheaper | Optional Level 2 backup |
-| Gemini Carbon | 4/4 | `$0.0209` | 4.0x cheaper | Optional Level 2 backup |
-| Claude Opus 5.5 | 4/4 | `$0.0840` | 1.0x baseline | Frontier reference |
+| Judge Model | Bugs Caught | Cost per PR | Latency | Relative Cost vs. Opus | Role in Block 04 Cascade |
+|---|---:|---:|---:|---:|---|
+| **Gemini Helium (LOW)** (`gemini-helium`) | **4/4** | **`$0.0080`** | `~9s` | **10.4x cheaper** | Level 1 default judge (low-cost mode) |
+| **Gemini Helium (default)** (`gemini-helium`) | **4/4 + 2 extra catches** | **`$0.0161`** | `~8s` | **5.2x cheaper** | Level 1 default judge (default thinking) |
+| Gemini Hydrogen (`gemini-4-hydrogen`) | 4/4 | `$0.0023` | — | 36.5x cheaper | Legacy Level 1 fallback |
+| **Claude Sonnet 5.5** (`claude-sonnet-5-5`) | **4/4** | **`$0.0115`** | — | **7.3x cheaper** | Level 2 senior escalation |
+| Gemini Neon | 4/4 | `$0.0184` | — | 4.6x cheaper | Optional Level 2 backup |
+| Gemini Carbon | 4/4 | `$0.0209` | — | 4.0x cheaper | Optional Level 2 backup |
+| Claude Opus 5.5 | 4/4 | `$0.0840` | — | 1.0x baseline | Frontier reference |
 
 ---
 

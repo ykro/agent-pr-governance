@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 const MAX_CHECKS = 5;
 const MAX_DIFF_CHARS = 12_000;
-const DEFAULT_L1_MODEL = process.env.JUDGE_L1_MODEL || 'gemini-4-hydrogen';
+const DEFAULT_L1_MODEL = process.env.JUDGE_L1_MODEL || 'gemini-helium';
 const DEFAULT_L2_MODEL = process.env.JUDGE_L2_MODEL || 'claude-sonnet-5-5';
 
 const NOISY_DIFF_FILE_PATTERN =
@@ -23,6 +23,7 @@ const CORE_BACKEND_PATTERN =
 
 // Per-1M token USD pricing table for direct API cost accounting
 const MODEL_PRICING_PER_1M = {
+  'gemini-helium': { input: 1.5, output: 7.5 },
   'gemini-4-hydrogen': { input: 0.5, output: 1.5 },
   'gemini-2.5-flash': { input: 0.3, output: 2.5 },
   'claude-sonnet-5-5': { input: 3.0, output: 15.0 },
@@ -61,7 +62,7 @@ export function detectModelFamily(modelId) {
     normalized.includes('gemini') ||
     normalized.includes('google/') ||
     normalized.startsWith('google-') ||
-    /(?:^|[/._:\s-])(gemma|neon|hydrogen|carbon)(?:$|[/._:\s-0-9])/.test(normalized)
+    /(?:^|[/._:\s-])(gemma|helium|neon|hydrogen|carbon)(?:$|[/._:\s-0-9])/.test(normalized)
   ) {
     return 'gemini';
   }
@@ -315,7 +316,9 @@ async function callGeminiDirect(model, userPrompt) {
   const content =
     data?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
   const inputTokens = data?.usageMetadata?.promptTokenCount ?? 0;
-  const outputTokens = data?.usageMetadata?.candidatesTokenCount ?? 0;
+  const outputTokens =
+    (data?.usageMetadata?.candidatesTokenCount ?? 0) +
+    (data?.usageMetadata?.thoughtsTokenCount ?? 0);
   return {
     model,
     content,
@@ -550,7 +553,7 @@ export async function evaluatePr(params) {
     }
   }
 
-  // 3. Level 1 Judge (Gemini Hydrogen)
+  // 3. Level 1 Judge (Gemini Helium)
   let l1Res;
   try {
     l1Res = await invokeModel('l1', l1Model, userPrompt, mockOptions);
