@@ -195,3 +195,16 @@ test('loads custom .governance/risk-rules.json and honors CLI --fail-on-critical
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('counts added ++expr and deleted --expr lines inside hunks without skipping them as headers', () => {
+  const diff = `diff --git a/src/counter.ts b/src/counter.ts
+index 1111111..2222222 100644
+--- a/src/counter.ts
++++ b/src/counter.ts
+@@ -1,3 +1,3 @@
+---n;
++++n;
+`;
+  const res = classifyPrRisk({ patch: diff, title: 'Adjust counter' });
+  assert.equal(res.diffLines, 2);
+});

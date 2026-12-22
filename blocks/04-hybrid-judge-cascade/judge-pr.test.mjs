@@ -8,10 +8,14 @@ import { fileURLToPath } from 'node:url';
 import {
   buildGeminiRequestBody,
   callGeminiDirect,
+  callOpenRouter,
   evaluatePr,
   filterJudgeDiff,
   isCoreBackendFile,
+  isHighRiskDiff,
+  isTrivialDiff,
   isUiFile,
+  parseDiffSummary,
 } from './judge-pr.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -455,4 +459,118 @@ index 1111111..2222222 100644
 +name = "httpx"
 `;
   assert.equal(filterJudgeDiff(lockfilesDiff), '');
+});
+
+test('uses 8192 max output tokens, surfaces finish_reason on truncation, sets escalated=true on l2-direct-error, and handles HTTP 200 OpenRouter errors', async () => {
+  const geminiBody = buildGeminiRequestBody('gemini-helium', 'diff prompt', {});
+  assert.equal(geminiBody.generationConfig.maxOutputTokens, 8192);
+
+  const prevFetch = globalThis.fetch;
+  const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+  const prevLite = process.env.LITELLM_BASE_URL;
+  let capturedMaxTokens = null;
+
+  process.env.OPENROUTER_API_KEY = 'sk-or-test-key';
+  delete process.env.LITELLM_BASE_URL;
+
+  try {
+    // 1. Truncated JSON on l2-direct surfaces finish_reason=length and sets escalated=true
+    globalThis.fetch = async (_url, init) => {
+      capturedMaxTokens = JSON.parse(init.body).max_tokens;
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [
+            {
+              finish_reason: 'length',
+              message: { content: '{"pass":false,"score":66,"summary":"truncated' },
+            },
+          ],
+          usage: { prompt_tokens: 1000, completion_tokens: 8192, cost: 0.01 },
+        }),
+      };
+    };
+
+    const truncRes = await evaluatePr({
+      patch: CLEAN_BACKEND_DIFF,
+      riskTier: 'tier2_critical',
+      mockOptions: { enabled: false },
+    });
+    assert.equal(capturedMaxTokens, 8192);
+    assert.equal(truncRes.pass, false);
+    assert.equal(truncRes.stage, 'l2-direct-error');
+    assert.equal(truncRes.escalated, true);
+    assert.match(truncRes.summary, /finish_reason=length/);
+
+    // 2. HTTP 200 with embedded error object throws descriptive error instead of invalid JSON
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        error: { message: 'Upstream provider timeout', code: 502 },
+      }),
+    });
+
+    await assert.rejects(
+      () => callOpenRouter('anthropic/claude-sonnet-5.6', 'test'),
+      /OpenRouter error: Upstream provider timeout/
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevOpenRouter !== undefined) process.env.OPENROUTER_API_KEY = prevOpenRouter;
+    else delete process.env.OPENROUTER_API_KEY;
+    if (prevLite !== undefined) process.env.LITELLM_BASE_URL = prevLite;
+    else delete process.env.LITELLM_BASE_URL;
+  }
+});
+
+test('tracks deleted sensitive files in parseDiffSummary and aligns sensitive path patterns with Block 03', () => {
+  const deletedAuthDiff = `diff --git a/src/auth/middleware.ts b/src/auth/middleware.ts
+deleted file mode 100644
+index 1111111..0000000
+--- a/src/auth/middleware.ts
++++ /dev/null
+@@ -1,3 +0,0 @@
+-export function requireAuth() {
+-  return true;
+-}
+`;
+  const summary = parseDiffSummary(deletedAuthDiff);
+  assert.deepEqual(summary.files, ['src/auth/middleware.ts']);
+  assert.equal(summary.filesChanged, 1);
+  assert.equal(summary.deletions, 3);
+  assert.equal(isHighRiskDiff(summary).highRisk, true);
+
+  for (const sensitivePath of [
+    'src/middleware/serve-static/index.ts',
+    'src/helper/proxy/index.ts',
+    'src/middleware/cors/index.ts',
+    'src/middleware/csrf/index.ts',
+    'src/utils/sanitize.ts',
+    'src/users/password.ts',
+  ]) {
+    const s = { files: [sensitivePath], filesChanged: 1, additions: 5, deletions: 1, totalLines: 6 };
+    assert.equal(isTrivialDiff(s, 'tier1_standard'), false, `Expected ${sensitivePath} not trivial`);
+    assert.equal(isHighRiskDiff(s).highRisk, true, `Expected ${sensitivePath} high risk`);
+  }
+});
+
+test('CLI accepts --tier alias and --spec-file in --mock mode', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-judge-cli-'));
+  const diffPath = path.join(tmpDir, 'clean.diff');
+  const specPath = path.join(tmpDir, 'spec.txt');
+  fs.writeFileSync(diffPath, CLEAN_BACKEND_DIFF, 'utf8');
+  fs.writeFileSync(specPath, 'Ensure atomic stock decrement.', 'utf8');
+
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', diffPath, '--tier', 'tier2_critical', '--spec-file', specPath, '--mock', '--json'],
+      { encoding: 'utf8' }
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.pass, true);
+    assert.equal(parsed.stage, 'l2-direct');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

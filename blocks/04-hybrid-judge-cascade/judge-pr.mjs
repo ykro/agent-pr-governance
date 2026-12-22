@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 const MAX_CHECKS = 5;
 const MAX_DIFF_CHARS = 12_000;
-const DEFAULT_L1_MODEL = process.env.JUDGE_L1_MODEL || 'gemini-helium';
-const DEFAULT_L2_MODEL = process.env.JUDGE_L2_MODEL || 'anthropic/claude-sonnet-5.6';
+const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
+const DEFAULT_L1_MODEL = 'gemini-helium';
+const DEFAULT_L2_MODEL = 'anthropic/claude-sonnet-5.6';
 
 const NOISY_DIFF_FILE_PATTERN =
   /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|Cargo\.lock)$|(^|\/)dist\/|\.min\.(js|css)$/i;
@@ -16,7 +17,7 @@ const UI_FILE_PATTERN =
   /(^|\/)(frontend|web|components|styles|pages)\/|\.(tsx|jsx|vue|svelte|css|scss|html)$/i;
 
 const SENSITIVE_PATH_PATTERN =
-  /(auth|payment|payments|billing|security|jwt|scim|passkey|crypto|\.env)/i;
+  /(auth|payment|payments|billing|security|jwt|scim|passkey|crypto|serve-static|proxy|cors|csrf|sanitize|password|\.env)/i;
 
 const TEST_FILE_PATTERN =
   /(^|\/)(__tests__|tests|test|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)(test_[^/]+\.py|[^/]+_test\.py|conftest\.py|[^/]+_test\.rs)$/i;
@@ -154,14 +155,45 @@ export function parseDiffSummary(patch) {
   let additions = 0;
   let deletions = 0;
 
-  for (const line of (patch ?? '').split(/\r?\n/)) {
-    if (line.startsWith('+++ b/')) {
-      files.add(line.slice(6).trim());
-      continue;
+  if (!patch || !patch.trim()) {
+    return { files: [], filesChanged: 0, additions: 0, deletions: 0, totalLines: 0 };
+  }
+
+  if (patch.includes('diff --git ')) {
+    const sections = patch.split(/^diff --git /m).filter(Boolean);
+    for (const section of sections) {
+      const lines = section.split(/\r?\n/);
+      const match = (lines[0] ?? '').match(/a\/(.+?)\s+b\/(.+)/);
+      const filePath = match?.[2] ?? match?.[1] ?? '';
+      if (filePath) {
+        files.add(filePath);
+      }
+      let inHunk = false;
+      for (const line of lines) {
+        if (line.startsWith('@@ ')) {
+          inHunk = true;
+          continue;
+        }
+        if (!inHunk) continue;
+        if (line.startsWith('+')) additions += 1;
+        else if (line.startsWith('-')) deletions += 1;
+      }
     }
-    if (line.startsWith('+++ ') || line.startsWith('--- ')) continue;
-    if (line.startsWith('+')) additions += 1;
-    else if (line.startsWith('-')) deletions += 1;
+  } else {
+    let inHunk = false;
+    for (const line of patch.split(/\r?\n/)) {
+      if (line.startsWith('+++ b/')) {
+        files.add(line.slice(6).trim());
+        continue;
+      }
+      if (line.startsWith('@@ ')) {
+        inHunk = true;
+        continue;
+      }
+      if (!inHunk && (line.startsWith('+++ ') || line.startsWith('--- '))) continue;
+      if (line.startsWith('+')) additions += 1;
+      else if (line.startsWith('-')) deletions += 1;
+    }
   }
 
   return {
@@ -280,7 +312,7 @@ async function callLiteLLM(model, userPrompt) {
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 2048,
+      max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
       messages: [
         { role: 'system', content: JUDGE_SYSTEM_PROMPT },
         { role: 'user', content: userPrompt },
@@ -293,13 +325,17 @@ async function callLiteLLM(model, userPrompt) {
   }
   const headerCost = Number.parseFloat(res.headers.get('x-litellm-response-cost') || '');
   const data = await res.json();
+  if (data?.error) {
+    throw new Error(`LiteLLM error: ${data.error.message || JSON.stringify(data.error).slice(0, 200)}`);
+  }
   const content = data?.choices?.[0]?.message?.content ?? '';
+  const finishReason = data?.choices?.[0]?.finish_reason ?? null;
   const inputTokens = data?.usage?.prompt_tokens ?? 0;
   const outputTokens = data?.usage?.completion_tokens ?? 0;
   const costUsd = Number.isFinite(headerCost)
     ? Number(headerCost.toFixed(6))
     : estimateCostUsd(model, inputTokens, outputTokens);
-  return { model, content, inputTokens, outputTokens, costUsd };
+  return { model, content, finishReason, inputTokens, outputTokens, costUsd };
 }
 
 export function buildGeminiRequestBody(model, userPrompt, env = process.env) {
@@ -316,7 +352,7 @@ export function buildGeminiRequestBody(model, userPrompt, env = process.env) {
 
   const generationConfig = {
     temperature: 0,
-    maxOutputTokens: 2048,
+    maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
     responseMimeType: 'application/json',
   };
   if (thinkingLevel) {
@@ -351,6 +387,7 @@ export async function callGeminiDirect(model, userPrompt) {
   const data = await res.json();
   const content =
     data?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+  const finishReason = data?.candidates?.[0]?.finishReason ?? null;
   const inputTokens = data?.usageMetadata?.promptTokenCount ?? 0;
   const outputTokens =
     (data?.usageMetadata?.candidatesTokenCount ?? 0) +
@@ -358,6 +395,7 @@ export async function callGeminiDirect(model, userPrompt) {
   return {
     model,
     content,
+    finishReason,
     inputTokens,
     outputTokens,
     costUsd: estimateCostUsd(model, inputTokens, outputTokens),
@@ -380,7 +418,7 @@ export async function callOpenRouter(model, userPrompt) {
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 2048,
+      max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
       messages: [
         { role: 'system', content: JUDGE_SYSTEM_PROMPT },
         { role: 'user', content: userPrompt },
@@ -392,7 +430,13 @@ export async function callOpenRouter(model, userPrompt) {
     throw new Error(`OpenRouter HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
   }
   const data = await res.json();
+  if (data?.error) {
+    throw new Error(
+      `OpenRouter error: ${data.error.message || JSON.stringify(data.error).slice(0, 200)}`
+    );
+  }
   const content = data?.choices?.[0]?.message?.content ?? '';
+  const finishReason = data?.choices?.[0]?.finish_reason ?? null;
   const inputTokens = data?.usage?.prompt_tokens ?? 0;
   const outputTokens = data?.usage?.completion_tokens ?? 0;
   const reportedCost = Number(data?.usage?.cost);
@@ -400,7 +444,7 @@ export async function callOpenRouter(model, userPrompt) {
     Number.isFinite(reportedCost) && reportedCost > 0
       ? Number(reportedCost.toFixed(6))
       : estimateCostUsd(model, inputTokens, outputTokens);
-  return { model, content, inputTokens, outputTokens, costUsd };
+  return { model, content, finishReason, inputTokens, outputTokens, costUsd };
 }
 
 async function callAnthropicDirect(model, userPrompt) {
@@ -418,7 +462,7 @@ async function callAnthropicDirect(model, userPrompt) {
     },
     body: JSON.stringify({
       model: apiModel,
-      max_tokens: 2048,
+      max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
       system: JUDGE_SYSTEM_PROMPT,
       messages: [{ role: 'user', content: userPrompt }],
     }),
@@ -430,11 +474,13 @@ async function callAnthropicDirect(model, userPrompt) {
   const data = await res.json();
   const content =
     data?.content?.filter((b) => b.type === 'text').map((b) => b.text).join('') ?? '';
+  const finishReason = data?.stop_reason ?? null;
   const inputTokens = data?.usage?.input_tokens ?? 0;
   const outputTokens = data?.usage?.output_tokens ?? 0;
   return {
     model,
     content,
+    finishReason,
     inputTokens,
     outputTokens,
     costUsd: estimateCostUsd(model, inputTokens, outputTokens),
@@ -527,8 +573,8 @@ function runMockJudge(stage, model, userPrompt, mockOptions) {
  * Runs the Hybrid Judge Cascade over a unified git diff.
  */
 export async function evaluatePr(params) {
-  const l1Model = params.l1Model || DEFAULT_L1_MODEL;
-  const l2Model = params.l2Model || DEFAULT_L2_MODEL;
+  const l1Model = params.l1Model || process.env.JUDGE_L1_MODEL || DEFAULT_L1_MODEL;
+  const l2Model = params.l2Model || process.env.JUDGE_L2_MODEL || DEFAULT_L2_MODEL;
   const riskTier = params.riskTier || 'tier1_standard';
   const coderModel = params.coderModel || 'unknown';
   const strictCrossFamily = Boolean(params.strictCrossFamily);
@@ -581,7 +627,7 @@ export async function evaluatePr(params) {
       checks: [{ name: 'judge_api', passed: false, detail: reason }],
       stage,
       judgeModel: modelsUsed.join(' -> ') || l1Model,
-      escalated: modelsUsed.length > 1,
+      escalated: modelsUsed.length > 1 || stage.startsWith('l2-'),
       escalationReasons: [reason],
       diffTruncated,
       crossFamily,
@@ -604,8 +650,9 @@ export async function evaluatePr(params) {
       const l2Res = await invokeModel('l2', l2Model, userPrompt, mockOptions);
       const parsed = parseJudgeJson(l2Res.content);
       if (!parsed) {
+        const suffix = l2Res.finishReason ? ` (finish_reason=${l2Res.finishReason})` : '';
         return buildFailClosed(
-          `Senior Judge (${l2Model}) returned invalid JSON`,
+          `Senior Judge (${l2Model}) returned invalid JSON${suffix}`,
           'l2-direct-error',
           [l2Model],
           0,
@@ -644,8 +691,9 @@ export async function evaluatePr(params) {
 
   const l1Parsed = parseJudgeJson(l1Res.content);
   if (!l1Parsed) {
+    const suffix = l1Res.finishReason ? ` (finish_reason=${l1Res.finishReason})` : '';
     return buildFailClosed(
-      `Level 1 Judge (${l1Model}) returned invalid JSON`,
+      `Level 1 Judge (${l1Model}) returned invalid JSON${suffix}`,
       'l1-error',
       [l1Model],
       l1Res.costUsd,
@@ -685,8 +733,9 @@ export async function evaluatePr(params) {
 
     const l2Parsed = parseJudgeJson(l2Res.content);
     if (!l2Parsed) {
+      const suffix = l2Res.finishReason ? ` (finish_reason=${l2Res.finishReason})` : '';
       return buildFailClosed(
-        `Level 2 Judge (${l2Model}) returned invalid JSON`,
+        `Level 2 Judge (${l2Model}) returned invalid JSON${suffix}`,
         'l2-escalation-error',
         [l1Res.model, l2Res.model],
         l1Res.costUsd,
@@ -752,9 +801,12 @@ function parseArgs(argv) {
     const token = argv[i];
     if (token === '--base' && argv[i + 1]) args.base = argv[++i];
     else if (token === '--diff-file' && argv[i + 1]) args.diffFile = argv[++i];
-    else if (token === '--risk-tier' && argv[i + 1]) args.riskTier = argv[++i];
+    else if ((token === '--risk-tier' || token === '--tier') && argv[i + 1]) args.riskTier = argv[++i];
     else if (token === '--coder-model' && argv[i + 1]) args.coderModel = argv[++i];
     else if (token === '--spec' && argv[i + 1]) args.spec = argv[++i];
+    else if (token === '--spec-file' && argv[i + 1]) {
+      args.spec = fs.readFileSync(path.resolve(argv[++i]), 'utf8');
+    }
     else if (token === '--strict-cross-family') args.strictCrossFamily = true;
     else if (token === '--mock') args.mock = true;
     else if (token === '--mock-l1-verdict' && argv[i + 1]) args.mockL1Verdict = argv[++i];

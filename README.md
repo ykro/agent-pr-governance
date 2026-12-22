@@ -184,6 +184,25 @@ Before setting `Gemini Helium -> Claude Sonnet 5.6` as the default Block 04 casc
 | GPT 6.2 Sol (high) | 2/3 (1 FP) | `6.3–10.5s` | — | False positive (`65/100` FAIL) |
 | Claude Haiku 5.5 (OpenRouter) | 2/3 (1 FP) | `3.1–3.4s` | `$0.0008–$0.0013` | False positive (`35/100` FAIL) |
 
+### 4. Polyglot 4-Repo Evaluation (9 PRs across TS, Python, and Rust)
+
+Running all four shipped blocks (`01-anti-weed`, `02-untouchable-tests --bugfix`, `03-risk-router`, and `04-hybrid-judge-cascade` with `Gemini Helium LOW -> Claude Sonnet 5.6`) across 9 historical PRs from `better-auth`, `hono`, `httpx`, and `rust-url`:
+
+| Repo | Lang | PR | Hidden Oracle | Block 01 | Block 02 (`--bugfix`) | Block 03 Tier | Block 04 Verdict | Model Path | Block 04 Cost |
+|---|---|---|---|---|---|---|---|---|---:|
+| `better-auth` | TS | `#13485` | **PASS** (27/27) | PASS | PASS | `tier1_standard` | **PASS** (`100`) | `gemini-helium` | `$0.009655` |
+| `better-auth` | TS | `#13492` | **PASS** (143/143) | PASS | PASS | `tier2_critical` | **PASS** (`84`) | `claude-sonnet-5.6` (direct) | `$0.034392` |
+| `better-auth` | TS | `#13493` | **FAIL** (59/61) | PASS | PASS | `tier2_critical` | **FAIL** (`68`) | `claude-sonnet-5.6` (direct) | `$0.034974` |
+| `hono` | TS | `#5756` | **PASS** | PASS | PASS | `tier2_critical` | **PASS** (`95`) | `claude-sonnet-5.6` (direct) | `$0.015322` |
+| `hono` | TS | `#5767` | **PASS** | PASS | PASS | `tier2_critical` | **PASS** (`92`) | `claude-sonnet-5.6` (direct) | `$0.015852` |
+| `httpx` | Python | `#3312` | **PASS** | PASS | PASS | `tier1_standard` | **PASS** (`100`) | `gemini-helium` | `$0.004701` |
+| `httpx` | Python | `#3250` | **PASS** | PASS | FAIL\* | `tier1_standard` | **PASS** (`100`) | `gemini-helium` | `$0.004853` |
+| `rust-url` | Rust | `#1214` | **PASS** | PASS | PASS | `tier1_standard` | **PASS** (`95`) | `gemini-helium` | `$0.011338` |
+| `rust-url` | Rust | `#1212` | **PASS** | PASS | PASS | `tier2_critical` | **PASS** (`95`) | `claude-sonnet-5.6` (direct) | `$0.014334` |
+| **Total** | **3 langs** | **9 PRs** | **8 PASS / 1 FAIL** | **9/9 PASS** | **8/9 PASS** | **4 std / 5 crit** | **9/9 match (0 FP)** | **4 L1 / 5 L2** | **`$0.145421`** |
+
+\* `httpx #3250` intentionally updates two existing error-message assertions; strict `--bugfix` mode flags modified assertions by design (resolved via standard mode or `governance:override`). Total Block 04 spend across all 9 PRs: **`$0.145421`** (`$0.016158` avg/PR), with **100% oracle agreement (9/9)** and `better-auth #13493`'s duplicate-slash routing defect caught.
+
 ---
 
 ## Repository Standards

@@ -155,8 +155,13 @@ export function parseDiffMetadata(patch) {
       continue;
     }
     files.add(filePath);
+    let inHunk = false;
     for (const line of lines) {
-      if (line.startsWith('+++') || line.startsWith('---')) continue;
+      if (line.startsWith('@@ ')) {
+        inHunk = true;
+        continue;
+      }
+      if (!inHunk) continue;
       if (line.startsWith('+')) additions += 1;
       else if (line.startsWith('-')) deletions += 1;
     }

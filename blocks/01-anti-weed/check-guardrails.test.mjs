@@ -336,3 +336,24 @@ index 1111111..4444444 100644
   assert.equal(prodBlockedRes.violations.length, 1);
   assert.equal(prodBlockedRes.violations[0].rule, 'no-suppression');
 });
+
+test('does not skip added ++expr or deleted --expr lines inside hunks as diff headers', () => {
+  const prefixIncrementDiff = `diff --git a/src/counter.ts b/src/counter.ts
+index 1111111..2222222 100644
+--- a/src/counter.ts
++++ b/src/counter.ts
+@@ -1,3 +1,4 @@
+ export function bump(n: number) {
+---n;
++++n; // @ts-ignore
+   return n;
+ }
+`;
+  const res = checkAntiWeedDiff(prefixIncrementDiff, { maxDiffLines: 250 });
+  assert.equal(res.passed, false);
+  assert.equal(res.additions, 1);
+  assert.equal(res.deletions, 1);
+  assert.equal(res.totalLines, 2);
+  assert.equal(res.violations.length, 1);
+  assert.equal(res.violations[0].rule, 'no-suppression');
+});

@@ -198,21 +198,20 @@ export function checkUntouchableTests(patch, options = {}) {
 
     const hunks = [];
     let currentHunk = null;
+    let inHunk = false;
     for (const line of lines) {
-      if (line.startsWith('+++') || line.startsWith('---')) {
-        continue;
-      }
       if (line.startsWith('@@ ')) {
+        inHunk = true;
         if (currentHunk && currentHunk.lines.length > 0) {
           hunks.push(currentHunk);
         }
         currentHunk = { header: line, lines: [], isRustInlineTest: false };
         continue;
       }
+      if (!inHunk) {
+        continue;
+      }
       if (line.startsWith('+') || line.startsWith('-') || line.startsWith(' ')) {
-        if (!currentHunk) {
-          currentHunk = { header: '', lines: [], isRustInlineTest: false };
-        }
         currentHunk.lines.push(line);
       }
     }

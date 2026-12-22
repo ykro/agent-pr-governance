@@ -393,3 +393,20 @@ index 1111111..3333333 100644
   const rules = new Set(cfgTestRes.violations.map((v) => v.rule));
   assert.ok(rules.has('untouchable-test-oracle'));
 });
+
+test('does not skip removed --expr lines inside test hunks as diff headers', () => {
+  const decrementRemovalDiff = `diff --git a/tests/counter.test.ts b/tests/counter.test.ts
+index 1111111..2222222 100644
+--- a/tests/counter.test.ts
++++ b/tests/counter.test.ts
+@@ -4,4 +4,4 @@ test('counter decrements', () => {
+   let n = 2;
+---n;
++++n;
+   expect(n).toBe(1);
+ });
+`;
+  const res = checkUntouchableTests(decrementRemovalDiff, { isBugfix: true });
+  assert.equal(res.passed, false);
+  assert.ok(res.violations.some((v) => v.rule === 'untouchable-test-oracle'));
+});

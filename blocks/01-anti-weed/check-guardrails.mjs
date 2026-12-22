@@ -219,15 +219,17 @@ export function checkAntiWeedDiff(patch, options = {}) {
     }
 
     let currentNewLine = 0;
+    let inHunk = false;
     const addedLinesBuffer = [];
 
     for (const line of lines) {
       if (line.startsWith('@@ ')) {
+        inHunk = true;
         const hunkMatch = line.match(/\+(\d+)/);
         currentNewLine = hunkMatch ? Number.parseInt(hunkMatch[1], 10) - 1 : 0;
         continue;
       }
-      if (line.startsWith('+++') || line.startsWith('---')) {
+      if (!inHunk) {
         continue;
       }
 
