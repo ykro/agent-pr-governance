@@ -282,7 +282,7 @@ Scripts catch mechanical shortcuts; written contracts prevent architectural drif
 
 ## AI SDLC Advisory
 
-Need these guardrails calibrated to your private repositories before rolling them out org-wide? Adrián Catalán and Ceci Castillo run 2-week fixed-scope blind historical audits directly inside your VPC using your own Vertex AI or AWS Bedrock endpoints. See an anonymized 1-page sample of what your engineering leadership receives at the end of Week 2 in [`examples/audit-deliverable-sample.md`](examples/audit-deliverable-sample.md), or open an issue to scope an audit.
+Need these guardrails calibrated to your private repositories before rolling them out org-wide? Adrián Catalán and Ceci Castillo advise engineering teams transitioning to an AI-assisted SDLC and run 2-week fixed-scope blind historical audits directly inside your VPC using your own Vertex AI or AWS Bedrock endpoints. See an anonymized 1-page sample of what your engineering leadership receives at the end of Week 2 in [`examples/audit-deliverable-sample.md`](examples/audit-deliverable-sample.md), or [book a 15-minute intro call](https://calendar.app.google/bzUd7AophFJToJYx7).
 
 ## License
 
