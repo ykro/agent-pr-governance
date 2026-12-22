@@ -1,4 +1,4 @@
-# Block 01: Anti-Weed Guardrails (`$0`, `<2s`)
+# Block 01: Slop Guard (`$0`, `<2s`)
 
 AI coding agents routinely silence errors instead of fixing them. They drop `@ts-ignore` above type mismatches, interpolate untrusted variables directly into SQL strings, leave excuse comments (`temporary workaround`), and turn 30-line bugfixes into 400-line refactors.
 
@@ -26,7 +26,7 @@ diff --git a/src/auth/users.ts b/src/auth/users.ts
 Running `check-guardrails.mjs` exits with code `1`:
 
 ```text
-Anti-Weed Guardrails FAILED (3 violation(s), 3 changed lines / limit 250)
+Slop Guard FAILED (3 violation(s), 3 changed lines / limit 250)
 - src/auth/users.ts [no-excuse-comment]: Disallowed LLM excuse comment: // temporary workaround
 - src/auth/users.ts [no-suppression]: Disallowed type or lint suppression directive: // @ts-ignore
 - src/auth/users.ts [no-raw-sql-interpolation]: Raw template interpolation inside SQL query: return db.query(`SELECT * FROM users WHERE email = '${email}' ORDER BY ${sort}`);
@@ -36,10 +36,10 @@ Anti-Weed Guardrails FAILED (3 violation(s), 3 changed lines / limit 250)
 
 ```bash
 # Against git base branch
-node blocks/01-anti-weed/check-guardrails.mjs --base origin/main --max-diff-lines 250
+node blocks/01-slop-guard/check-guardrails.mjs --base origin/main --max-diff-lines 250
 
 # Against a saved diff file with JSON output
-node blocks/01-anti-weed/check-guardrails.mjs --diff-file pr.diff --json
+node blocks/01-slop-guard/check-guardrails.mjs --diff-file pr.diff --json
 ```
 
 | Flag | Default | Description |
@@ -52,5 +52,5 @@ node blocks/01-anti-weed/check-guardrails.mjs --diff-file pr.diff --json
 ## Install in GitHub Actions (2 Minutes)
 
 1. Copy `check-guardrails.mjs` into `.github/scripts/check-guardrails.mjs`.
-2. Copy [`workflow.example.yml`](workflow.example.yml) into `.github/workflows/anti-weed.yml`.
-3. Mark the `anti-weed` check as required in your branch protection rules.
+2. Copy [`workflow.example.yml`](workflow.example.yml) into `.github/workflows/slop-guard.yml`.
+3. Mark the `slop-guard` check as required in your branch protection rules.

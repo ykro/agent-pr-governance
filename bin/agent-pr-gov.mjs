@@ -5,9 +5,9 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import {
-  checkAntiWeedDiff,
+  checkSlopGuardDiff,
   loadGovernanceConfig,
-} from '../blocks/01-anti-weed/check-guardrails.mjs';
+} from '../blocks/01-slop-guard/check-guardrails.mjs';
 import { checkUntouchableTests } from '../blocks/02-untouchable-tests/check-untouchable-tests.mjs';
 import {
   classifyPrRisk,
@@ -18,7 +18,7 @@ export function formatHelp() {
   return [
     'agent-pr-gov — Zero-config local pre-push governance check ($0, <5ms)',
     '',
-    'Runs Blocks 01 (Anti-Weed), 02 (Untouchable Tests), and 03 (Risk Router)',
+    'Runs Blocks 01 (Slop Guard), 02 (Untouchable Tests), and 03 (Risk Router)',
     'on your local branch or staged diff before you push to CI.',
     '',
     'Usage:',
@@ -197,7 +197,7 @@ export function runLocalCheck(args, cwd = process.cwd()) {
       ? args.maxDiffLines
       : config.maxDiffLines ?? 250;
 
-  const block01 = checkAntiWeedDiff(patch, {
+  const block01 = checkSlopGuardDiff(patch, {
     maxDiffLines,
     ignorePaths: config.ignorePaths,
   });
@@ -249,7 +249,7 @@ function printHumanReport(result) {
   console.log('');
 
   console.log(
-    `[Block 01 · Anti-Weed]         ${result.block01.passed ? 'PASS' : 'BLOCKED'} (${result.block01.violations.length} violation(s))`
+    `[Block 01 · Slop Guard]        ${result.block01.passed ? 'PASS' : 'BLOCKED'} (${result.block01.violations.length} violation(s))`
   );
   for (const v of result.block01.violations) {
     const loc = v.line > 0 ? `${v.file}:${v.line}` : v.file;

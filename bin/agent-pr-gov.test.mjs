@@ -83,7 +83,7 @@ test('agent-pr-gov check passes on a clean diff', () => {
 
   const res = runCli(['check', '--diff-file', diffPath, '--title', 'feat(utils): guard invalid date']);
   assert.equal(res.status, 0);
-  assert.match(res.stdout, /\[Block 01 · Anti-Weed\]\s+PASS/);
+  assert.match(res.stdout, /\[Block 01 · Slop Guard\]\s+PASS/);
   assert.match(res.stdout, /\[Block 02 · Untouchable Tests\]\s+PASS/);
   assert.match(res.stdout, /Result: PASS/);
 });
@@ -102,7 +102,7 @@ test('agent-pr-gov check blocks on a dirty diff and supports --warn-only and --j
     'fix(auth): speed up session query',
   ]);
   assert.equal(blocked.status, 1);
-  assert.match(blocked.stdout, /\[Block 01 · Anti-Weed\]\s+BLOCKED/);
+  assert.match(blocked.stdout, /\[Block 01 · Slop Guard\]\s+BLOCKED/);
   assert.match(blocked.stdout, /\[Block 02 · Untouchable Tests\]\s+BLOCKED/);
   assert.match(blocked.stdout, /\[Block 03 · Risk Router\]\s+TIER2_CRITICAL/);
   assert.match(blocked.stdout, /Result: BLOCKED/);

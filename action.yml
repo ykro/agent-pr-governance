@@ -1,5 +1,5 @@
 name: 'Agent PR Governance'
-description: 'Drop-in CI governance blocks (Anti-Weed, Untouchable Tests, Risk Router, and optional Hybrid Judge Cascade) for AI-generated pull requests.'
+description: 'Drop-in CI governance blocks (Slop Guard, Untouchable Tests, Risk Router, and optional Hybrid Judge Cascade) for AI-generated pull requests.'
 
 inputs:
   base-ref:
@@ -88,7 +88,7 @@ runs:
         fi
         echo "base_ref=$TARGET_BASE" >> "$GITHUB_OUTPUT"
 
-    - name: Block 01 · Anti-Weed Guardrails ($0)
+    - name: Block 01 · Slop Guard ($0)
       if: inputs.skip-deterministic != 'true'
       shell: bash
       env:
@@ -97,7 +97,7 @@ runs:
         PR_LABELS: ${{ inputs.pr-labels }}
         WARN_ONLY: ${{ inputs.warn-only }}
       run: |
-        node "$ACTION_PATH/blocks/01-anti-weed/check-guardrails.mjs" \
+        node "$ACTION_PATH/blocks/01-slop-guard/check-guardrails.mjs" \
           --base "$BASE_REF" \
           --max-diff-lines 250
 

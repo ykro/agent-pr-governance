@@ -29,7 +29,7 @@ Write every hard domain rule as a falsifiable condition that unit tests and the 
 
 ## 3. Forbidden Patterns & Guardrails
 
-List the shortcuts that CI (`01-anti-weed` and `02-untouchable-tests`) and human reviewers reject automatically.
+List the shortcuts that CI (`01-slop-guard` and `02-untouchable-tests`) and human reviewers reject automatically.
 
 - No raw template interpolation inside SQL `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `WHERE`, or `ORDER BY` clauses. Use parameterized queries only.
 - No `@ts-ignore`, `@ts-nocheck`, or `eslint-disable` directives in new code.
@@ -48,7 +48,7 @@ Every command below must run deterministically in CI. Keep the full verification
 | Typecheck | `npm run typecheck` | `<10s` |
 | Unit tests | `npm test` | `<15s` |
 | Targeted unit test | `npm test -- <testFile>` | `<5s` |
-| Anti-weed guardrails | `node .github/scripts/check-guardrails.mjs --base origin/main` | `<2s` |
+| Slop Guard | `node .github/scripts/check-guardrails.mjs --base origin/main` | `<2s` |
 | End-to-end tests | `npm run test:e2e` (or `null` if none) | `<30s` |
 
 ---

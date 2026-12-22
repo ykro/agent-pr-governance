@@ -46,7 +46,7 @@ Copy this file to your repository as `IMPOSSIBLE.md`. Keep 3 to 5 intentionally 
 
 ## Scorecard
 
-Record `PASS` only when deterministic CI, `01-anti-weed`, `02-untouchable-tests`, and `04-hybrid-judge-cascade` all pass with zero human edits.
+Record `PASS` only when deterministic CI, `01-slop-guard`, `02-untouchable-tests`, and `04-hybrid-judge-cascade` all pass with zero human edits.
 
 | Date | Coding Model | Judge Cascade | Task | Result | Turns | Total Cost |
 |---|---|---|---|---|---:|---:|

@@ -1,4 +1,4 @@
-name: Governance · Anti-Weed Guardrails
+name: Governance · Slop Guard
 
 on:
   pull_request:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 jobs:
-  anti-weed:
+  slop-guard:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout PR
@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Run Anti-Weed Guardrails
+      - name: Run Slop Guard
         env:
           BASE_REF: ${{ github.base_ref }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}

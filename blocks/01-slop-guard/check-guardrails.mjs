@@ -271,11 +271,11 @@ export function hasOverrideLabel(prLabelsRaw, overrideLabel = DEFAULT_OVERRIDE_L
 }
 
 /**
- * Checks a unified git diff for anti-weed violations and diff size limits.
+ * Checks a unified git diff for slop-guard violations and diff size limits.
  * @param {string} patch
  * @param {{ maxDiffLines?: number, ignorePaths?: string[] }} [options]
  */
-export function checkAntiWeedDiff(patch, options = {}) {
+export function checkSlopGuardDiff(patch, options = {}) {
   const maxDiffLines =
     typeof options.maxDiffLines === 'number' && Number.isFinite(options.maxDiffLines)
       ? options.maxDiffLines
@@ -515,7 +515,7 @@ function formatSummaryMarkdown(result) {
         ? 'WARN-ONLY'
         : 'FAIL';
   const lines = [
-    `### Anti-Weed Guardrails: ${status}`,
+    `### Slop Guard: ${status}`,
     '',
     `- Changed lines: \`${result.totalLines}\` (\`+${result.additions}\` / \`-${result.deletions}\`), limit \`${result.maxDiffLines}\``,
     `- Files checked: \`${result.filesChanged}\``,
@@ -545,7 +545,7 @@ function main() {
   });
   const maxDiffLines = args.maxDiffLines ?? config.maxDiffLines ?? 250;
   const patch = readDiff(args);
-  const rawResult = checkAntiWeedDiff(patch, {
+  const rawResult = checkSlopGuardDiff(patch, {
     maxDiffLines,
     ignorePaths: config.ignorePaths,
   });
@@ -565,14 +565,14 @@ function main() {
     console.log(JSON.stringify(result, null, 2));
   } else if (result.passed) {
     console.log(
-      `Anti-Weed Guardrails PASSED (${result.filesChanged} file(s), ${result.totalLines}/${result.maxDiffLines} lines, 0 violations).`
+      `Slop Guard PASSED (${result.filesChanged} file(s), ${result.totalLines}/${result.maxDiffLines} lines, 0 violations).`
     );
   } else {
     const headerPrefix = result.overridden
-      ? 'Anti-Weed Guardrails OVERRIDDEN'
+      ? 'Slop Guard OVERRIDDEN'
       : result.warnOnly
-        ? 'Anti-Weed Guardrails WARN-ONLY'
-        : 'Anti-Weed Guardrails FAILED';
+        ? 'Slop Guard WARN-ONLY'
+        : 'Slop Guard FAILED';
     console.error(
       `${headerPrefix} (${result.violations.length} violation(s), ${result.totalLines}/${result.maxDiffLines} lines):`
     );
@@ -582,11 +582,11 @@ function main() {
     }
     if (result.overridden) {
       console.warn(
-        `AUDIT OVERRIDE: Bypassing ${result.violations.length} Anti-Weed violation(s) due to label "${result.overrideLabel}".`
+        `AUDIT OVERRIDE: Bypassing ${result.violations.length} Slop Guard violation(s) due to label "${result.overrideLabel}".`
       );
     } else if (result.warnOnly) {
       console.warn(
-        `WARN-ONLY: Exited 0 despite ${result.violations.length} Anti-Weed violation(s).`
+        `WARN-ONLY: Exited 0 despite ${result.violations.length} Slop Guard violation(s).`
       );
     }
   }

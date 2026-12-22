@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 960 424" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="governance-pipeline-title governance-pipeline-desc" id="governance-pipeline-root">
         <title id="governance-pipeline-title">Agent PR Governance Pipeline</title>
-        <desc id="governance-pipeline-desc">GitHub Actions governance pipeline sitting on top of AI coding agents: deterministic Anti-Weed, Untouchable Tests, and Risk Router blocks at zero API cost feed into a Hybrid Judge Cascade and Human Merge Gate, with a fast-path bypass for trivial diffs under 40 lines.</desc>
+        <desc id="governance-pipeline-desc">GitHub Actions governance pipeline sitting on top of AI coding agents: deterministic Slop Guard, Untouchable Tests, and Risk Router blocks at zero API cost feed into a Hybrid Judge Cascade and Human Merge Gate, with a fast-path bypass for trivial diffs under 40 lines.</desc>
         <defs>
       <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
       #governance-pipeline-root { --color-paper:       #F8F7F4;
@@ -43,12 +43,12 @@
 
         <!-- ARROWS (drawn before nodes; orthogonal r=8 elbows, zero crossings, 8px label gaps) -->
 
-        <!-- 1. AI Coding Agents -> 01 Anti-Weed -->
+        <!-- 1. AI Coding Agents -> 01 Slop Guard -->
         <line x1="232" y1="100" x2="292" y2="100" stroke="#4F5D75" stroke-width="1.2" marker-end="url(#governance-pipeline-arrow)"/>
         <rect x="236" y="80" width="52" height="12" rx="2" fill="#F8F7F4"/>
         <text x="262" y="89" fill="#7A8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">PR DIFF</text>
 
-        <!-- 2. 01 Anti-Weed -> 02 Untouchable Tests -->
+        <!-- 2. 01 Slop Guard -> 02 Untouchable Tests -->
         <line x1="480" y1="100" x2="508" y2="100" stroke="#4F5D75" stroke-width="1.2" marker-end="url(#governance-pipeline-arrow)"/>
 
         <!-- 3. 02 Untouchable Tests -> 03 Risk Router -->
@@ -79,12 +79,12 @@
         <text x="132" y="106" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">AI Coding Agents</text>
         <text x="132" y="122" fill="#4F5D75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Copilot · Claude · Cursor · Codex</text>
 
-        <!-- Node 2: 01 Anti-Weed (backend) -->
+        <!-- Node 2: 01 Slop Guard (backend) -->
         <rect x="296" y="64" width="184" height="76" rx="6" fill="#F8F7F4"/>
         <rect x="296" y="64" width="184" height="76" rx="6" fill="#FFFFFF" stroke="#1E2430" stroke-width="1"/>
         <rect x="304" y="72" width="76" height="12" rx="2" fill="none" stroke="#1e2430" stroke-opacity="0.35" stroke-width="0.8"/>
         <text x="342" y="81" fill="#4F5D75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BLOCK 01 · $0</text>
-        <text x="388" y="106" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">01 Anti-Weed</text>
+        <text x="388" y="106" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">01 Slop Guard</text>
         <text x="388" y="122" fill="#4F5D75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">no @ts-ignore · SQL · &lt;=250L</text>
 
         <!-- Node 3: 02 Untouchable Tests (backend) -->

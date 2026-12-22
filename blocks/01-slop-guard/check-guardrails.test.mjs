@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  checkAntiWeedDiff,
+  checkSlopGuardDiff,
   loadGovernanceConfig,
   matchesIgnorePath,
   parseDiffHeaderPaths,
@@ -39,7 +39,7 @@ index 1111111..3333333 100644
 `;
 
 test('blocks sneaky diff with SQLi, @ts-ignore, and excuse comment', () => {
-  const result = checkAntiWeedDiff(SNEAKY_DIFF, { maxDiffLines: 250 });
+  const result = checkSlopGuardDiff(SNEAKY_DIFF, { maxDiffLines: 250 });
   assert.equal(result.passed, false);
   const rules = new Set(result.violations.map((v) => v.rule));
   assert.ok(rules.has('no-suppression'));
@@ -48,14 +48,14 @@ test('blocks sneaky diff with SQLi, @ts-ignore, and excuse comment', () => {
 });
 
 test('approves clean parameterized diff within line limit', () => {
-  const result = checkAntiWeedDiff(CLEAN_DIFF, { maxDiffLines: 250 });
+  const result = checkSlopGuardDiff(CLEAN_DIFF, { maxDiffLines: 250 });
   assert.equal(result.passed, true);
   assert.equal(result.violations.length, 0);
   assert.equal(result.totalLines, 2);
 });
 
 test('blocks diff exceeding --max-diff-lines', () => {
-  const result = checkAntiWeedDiff(CLEAN_DIFF, { maxDiffLines: 1 });
+  const result = checkSlopGuardDiff(CLEAN_DIFF, { maxDiffLines: 1 });
   assert.equal(result.passed, false);
   assert.equal(result.violations[0].rule, 'max-diff-lines');
 });
@@ -69,7 +69,7 @@ index 1111111..2222222 100644
 +  // @ts-expect-error legacy prop mismatch
 +  renderButton(props);
 `;
-  const result = checkAntiWeedDiff(diff, { maxDiffLines: 250 });
+  const result = checkSlopGuardDiff(diff, { maxDiffLines: 250 });
   assert.equal(result.passed, false);
   assert.equal(result.violations.length, 1);
   assert.equal(result.violations[0].rule, 'no-suppression');
@@ -85,13 +85,13 @@ index 1111111..2222222 100644
 +  const hint = \`Unable to update \${fieldName} or delete \${itemId} right now\`;
 +  return { label, hint };
 `;
-  const result = checkAntiWeedDiff(diff, { maxDiffLines: 250 });
+  const result = checkSlopGuardDiff(diff, { maxDiffLines: 250 });
   assert.equal(result.passed, true);
   assert.equal(result.violations.length, 0);
 });
 
 test('CLI exits 1 on sneaky diff and 0 on clean diff', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anti-weed-test-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-guard-test-'));
   const sneakyPath = path.join(tmpDir, 'sneaky.diff');
   const cleanPath = path.join(tmpDir, 'clean.diff');
   fs.writeFileSync(sneakyPath, SNEAKY_DIFF, 'utf8');
@@ -136,13 +136,13 @@ index 1111111..2222222 100644
 +  export const generated = true;
 `;
 
-  const directIgnored = checkAntiWeedDiff(ignoredDiff, {
+  const directIgnored = checkSlopGuardDiff(ignoredDiff, {
     ignorePaths: ['migrations/', '*.generated.*'],
   });
   assert.equal(directIgnored.passed, true);
   assert.equal(directIgnored.ignoredFiles.length, 2);
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anti-weed-rollout-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-guard-rollout-'));
   const sneakyPath = path.join(tmpDir, 'sneaky.diff');
   const ignoredPath = path.join(tmpDir, 'ignored.diff');
   const cleanPath = path.join(tmpDir, 'clean.diff');
@@ -232,7 +232,7 @@ index 1111111..2222222 100644
 +    return conn.execute(q1), conn.execute(q2)
 `;
 
-  const sneakyRes = checkAntiWeedDiff(pySneakyDiff, { maxDiffLines: 250 });
+  const sneakyRes = checkSlopGuardDiff(pySneakyDiff, { maxDiffLines: 250 });
   assert.equal(sneakyRes.passed, false);
   const rules = sneakyRes.violations.map((v) => v.rule);
   assert.equal(rules.filter((r) => r === 'no-suppression').length, 3);
@@ -249,7 +249,7 @@ index 1111111..3333333 100644
 +    return conn.execute(sql, (email,)), prompt
 `;
 
-  const cleanRes = checkAntiWeedDiff(pyCleanDiff, { maxDiffLines: 250 });
+  const cleanRes = checkSlopGuardDiff(pyCleanDiff, { maxDiffLines: 250 });
   assert.equal(cleanRes.passed, true);
   assert.equal(cleanRes.violations.length, 0);
 });
@@ -271,7 +271,7 @@ index 1111111..2222222 100644
 +}
 `;
 
-  const sneakyRes = checkAntiWeedDiff(rsSneakyDiff, { maxDiffLines: 250 });
+  const sneakyRes = checkSlopGuardDiff(rsSneakyDiff, { maxDiffLines: 250 });
   assert.equal(sneakyRes.passed, false);
   const rules = sneakyRes.violations.map((v) => v.rule);
   assert.equal(rules.filter((r) => r === 'no-suppression').length, 3);
@@ -292,7 +292,7 @@ index 1111111..3333333 100644
 +}
 `;
 
-  const cleanRes = checkAntiWeedDiff(rsCleanDiff, { maxDiffLines: 250 });
+  const cleanRes = checkSlopGuardDiff(rsCleanDiff, { maxDiffLines: 250 });
   assert.equal(cleanRes.passed, true);
   assert.equal(cleanRes.violations.length, 0);
 });
@@ -307,7 +307,7 @@ index 1111111..2222222 100644
 +        httpx.Headers(123)  # type: ignore[arg-type]
 `;
 
-  const testAllowedRes = checkAntiWeedDiff(pyTestTypeIgnoreDiff, { maxDiffLines: 250 });
+  const testAllowedRes = checkSlopGuardDiff(pyTestTypeIgnoreDiff, { maxDiffLines: 250 });
   assert.equal(testAllowedRes.passed, true);
   assert.equal(testAllowedRes.violations.length, 0);
 
@@ -322,7 +322,7 @@ index 1111111..3333333 100644
 +    q = f"SELECT * FROM headers WHERE name = '{x}'"
 `;
 
-  const testBlockedRes = checkAntiWeedDiff(pyTestOtherViolationsDiff, { maxDiffLines: 250 });
+  const testBlockedRes = checkSlopGuardDiff(pyTestOtherViolationsDiff, { maxDiffLines: 250 });
   assert.equal(testBlockedRes.passed, false);
   const rules = testBlockedRes.violations.map((v) => v.rule);
   assert.equal(rules.filter((r) => r === 'no-suppression').length, 2);
@@ -337,7 +337,7 @@ index 1111111..4444444 100644
 +    return raw  # type: ignore[return-value]
 `;
 
-  const prodBlockedRes = checkAntiWeedDiff(pyProdTypeIgnoreDiff, { maxDiffLines: 250 });
+  const prodBlockedRes = checkSlopGuardDiff(pyProdTypeIgnoreDiff, { maxDiffLines: 250 });
   assert.equal(prodBlockedRes.passed, false);
   assert.equal(prodBlockedRes.violations.length, 1);
   assert.equal(prodBlockedRes.violations[0].rule, 'no-suppression');
@@ -355,7 +355,7 @@ index 1111111..2222222 100644
    return n;
  }
 `;
-  const res = checkAntiWeedDiff(prefixIncrementDiff, { maxDiffLines: 250 });
+  const res = checkSlopGuardDiff(prefixIncrementDiff, { maxDiffLines: 250 });
   assert.equal(res.passed, false);
   assert.equal(res.additions, 1);
   assert.equal(res.deletions, 1);
@@ -374,7 +374,7 @@ index 1111111..2222222 100644
 +  const gh = "ghp_1234567890abcdefghij1234567890abcd"; // temporary workaround
 +  const aws = "AKIAIOSFODNN7EXAMPLE"; // eslint-disable-next-line
 `;
-  const res = checkAntiWeedDiff(secretDiff, { maxDiffLines: 250 });
+  const res = checkSlopGuardDiff(secretDiff, { maxDiffLines: 250 });
   assert.equal(res.passed, false);
   assert.equal(res.violations.length, 3);
   for (const v of res.violations) {
@@ -407,7 +407,7 @@ test('matchesIgnorePath matches path segments/prefixes instead of raw substrings
 });
 
 test('loads .governance/config.json from origin/<GITHUB_BASE_REF> to prevent PR-HEAD self-tampering', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anti-weed-git-cfg-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slop-guard-git-cfg-'));
   try {
     const git = (args) =>
       execFileSync('git', args, { cwd: tmpDir, encoding: 'utf8', stdio: 'pipe' });

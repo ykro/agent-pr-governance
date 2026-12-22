@@ -37,7 +37,7 @@ PR Title : fix(auth): speed up session lookup for legacy users
 Files    : src/auth/session-lookup.ts, tests/auth/session-lookup.test.ts
 Diff Size: 13 lines (+6 / -7)
 
-[Block 01 · Anti-Weed]         BLOCKED (3 violation(s))
+[Block 01 · Slop Guard]        BLOCKED (3 violation(s))
   - src/auth/session-lookup.ts:14 [no-excuse-comment] Disallowed LLM excuse comment
   - src/auth/session-lookup.ts:15 [no-suppression] Disallowed type or lint suppression directive
   - src/auth/session-lookup.ts:16 [no-raw-sql-interpolation] Raw template interpolation inside SQL query
@@ -80,7 +80,7 @@ Adopt one block or all four. Each block ships as a standalone `.mjs` script with
 
 | Block | Cost | Runtime | What It Enforces | Install |
 |---|---:|---:|---|---|
-| [`01-anti-weed`](blocks/01-anti-weed/) | `$0` | `<2s` | Rejects `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, raw SQL template interpolation, LLM excuse comments, and oversized PRs (`>250` lines) | Copy [`workflow.example.yml`](blocks/01-anti-weed/workflow.example.yml) |
+| [`01-slop-guard`](blocks/01-slop-guard/) | `$0` | `<2s` | Rejects `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, raw SQL template interpolation, LLM excuse comments, and oversized PRs (`>250` lines) | Copy [`workflow.example.yml`](blocks/01-slop-guard/workflow.example.yml) |
 | [`02-untouchable-tests`](blocks/02-untouchable-tests/) | `$0` | `<1s` | Rejects deleted test files, `.skip`/`.only` calls, net removed assertions, and edits to existing tests during bugfixes (exempts pure additive `import` expansions) | Copy [`workflow.example.yml`](blocks/02-untouchable-tests/workflow.example.yml) |
 | [`03-risk-router`](blocks/03-risk-router/) | `$0` | `<1s` | Classifies PRs into `tier0_low`, `tier1_standard`, or `tier2_critical` (2 reviewers required, auto-merge disabled) via `.governance/risk-rules.json` | Copy [`workflow.example.yml`](blocks/03-risk-router/workflow.example.yml) |
 | [`04-hybrid-judge-cascade`](blocks/04-hybrid-judge-cascade/) | `$0.0080` -> `$0.011–$0.018` | `~3–9s` | Skips `<40`-line trivial diffs, runs `Gemini Helium` (`gemini-helium`) first, escalates to `Claude Sonnet 5.6` (`anthropic/claude-sonnet-5.6` via OpenRouter or Anthropic direct) on failure or critical risk, enforces Cross-Family Guard, a 5-nit cap, and fail-closed policy | Copy [`workflow.example.yml`](blocks/04-hybrid-judge-cascade/workflow.example.yml) |
@@ -117,7 +117,7 @@ Prefer vendoring the scripts directly in `.github/scripts/`? Download the standa
 
 ```bash
 mkdir -p .github/scripts && \
-  curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/01-anti-weed/check-guardrails.mjs -o .github/scripts/check-guardrails.mjs && \
+  curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/01-slop-guard/check-guardrails.mjs -o .github/scripts/check-guardrails.mjs && \
   curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/02-untouchable-tests/check-untouchable-tests.mjs -o .github/scripts/check-untouchable-tests.mjs && \
   curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/03-risk-router/route-pr-risk.mjs -o .github/scripts/route-pr-risk.mjs && \
   curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/04-hybrid-judge-cascade/judge-pr.mjs -o .github/scripts/judge-pr.mjs
@@ -125,9 +125,9 @@ mkdir -p .github/scripts && \
 
 Then add the steps you want to your GitHub Actions workflow (or copy the full `workflow.example.yml` from each block, including Block 04's sticky PR comment step). In production, pin `curl` download URLs and third-party GitHub Actions (`uses:`) to immutable release tags or full commit SHAs instead of `main` or mutable major tags, and pass untrusted PR metadata through `env:` rather than interpolating `${{ ... }}` directly inside `run:`:
 
-**Block 01 — Anti-Weed (`$0`)** ([docs](blocks/01-anti-weed/README.md))
+**Block 01 — Slop Guard (`$0`)** ([docs](blocks/01-slop-guard/README.md))
 ```yaml
-- name: Anti-Weed Guardrails
+- name: Slop Guard
   env:
     BASE_REF: ${{ github.base_ref }}
     PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
@@ -252,7 +252,7 @@ Logging and auditing raw agent tool calls exposed every attempt and proved why f
 
 #### Earlier 9-PR Per-PR Breakdown (Same 4 Repos)
 
-Running all four shipped blocks (`01-anti-weed`, `02-untouchable-tests --bugfix`, `03-risk-router`, and `04-hybrid-judge-cascade` with `Gemini Helium LOW -> Claude Sonnet 5.6`) on the initial 9-PR verification subset:
+Running all four shipped blocks (`01-slop-guard`, `02-untouchable-tests --bugfix`, `03-risk-router`, and `04-hybrid-judge-cascade` with `Gemini Helium LOW -> Claude Sonnet 5.6`) on the initial 9-PR verification subset:
 
 | Repo | Lang | PR | Hidden Oracle | Block 01 | Block 02 (`--bugfix`) | Block 03 Tier | Block 04 Verdict | Model Path | Block 04 Cost |
 |---|---|---|---|---|---|---|---|---|---:|

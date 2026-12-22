@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { performance } from 'node:perf_hooks';
-import { checkAntiWeedDiff } from '../blocks/01-anti-weed/check-guardrails.mjs';
+import { checkSlopGuardDiff } from '../blocks/01-slop-guard/check-guardrails.mjs';
 import { checkUntouchableTests } from '../blocks/02-untouchable-tests/check-untouchable-tests.mjs';
 import { classifyPrRisk } from '../blocks/03-risk-router/route-pr-risk.mjs';
 
@@ -37,7 +37,7 @@ index 2b7c1a9..9c4e0f1 100644
 function main() {
   const startedAt = performance.now();
 
-  const antiWeed = checkAntiWeedDiff(SNEAKY_PR_DIFF, { maxDiffLines: 250 });
+  const slopGuard = checkSlopGuardDiff(SNEAKY_PR_DIFF, { maxDiffLines: 250 });
   const untouchable = checkUntouchableTests(SNEAKY_PR_DIFF, { isBugfix: true });
   const risk = classifyPrRisk({
     patch: SNEAKY_PR_DIFF,
@@ -45,18 +45,18 @@ function main() {
   });
 
   const elapsedMs = Math.round(performance.now() - startedAt);
-  const totalViolations = antiWeed.violations.length + untouchable.violations.length;
+  const totalViolations = slopGuard.violations.length + untouchable.violations.length;
 
   console.log('====================================================================');
   console.log('  agent-pr-governance · 10-Second Deterministic Demo ($0 API keys)');
   console.log('====================================================================');
   console.log(`PR Title : ${SNEAKY_PR_TITLE}`);
   console.log(`Files    : ${risk.files.join(', ')}`);
-  console.log(`Diff Size: ${antiWeed.totalLines} lines (+${antiWeed.additions} / -${antiWeed.deletions})`);
+  console.log(`Diff Size: ${slopGuard.totalLines} lines (+${slopGuard.additions} / -${slopGuard.deletions})`);
   console.log('');
 
-  console.log(`[Block 01 · Anti-Weed]         ${antiWeed.passed ? 'PASS' : 'BLOCKED'} (${antiWeed.violations.length} violation(s))`);
-  for (const v of antiWeed.violations) {
+  console.log(`[Block 01 · Slop Guard]        ${slopGuard.passed ? 'PASS' : 'BLOCKED'} (${slopGuard.violations.length} violation(s))`);
+  for (const v of slopGuard.violations) {
     console.log(`  - ${v.file}:${v.line} [${v.rule}] ${v.message}`);
   }
   console.log('');
