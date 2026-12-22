@@ -1,0 +1,32 @@
+{
+  "name": "better-auth",
+  "packageManager": "pnpm",
+  "architectureDoc": "AGENTS.md",
+  "commands": {
+    "typecheck": "pnpm --filter better-auth typecheck",
+    "testTargeted": "./node_modules/.bin/vitest run {{testFile}}",
+    "testFull": "./node_modules/.bin/vitest run packages/better-auth",
+    "lintGuardrails": null,
+    "e2e": null,
+    "build": "npm_config_manage_package_manager_versions=false ./node_modules/.bin/turbo build --env-mode=loose --filter=better-auth^... --filter=@better-auth/memory-adapter^..."
+  },
+  "skipScreenshots": true,
+  "riskPaths": {
+    "tier2Critical": [
+      "**/auth/**",
+      "**/jwt/**",
+      "**/scim/**",
+      "**/passkey/**",
+      "**/crypto/**",
+      "**/captcha/**"
+    ],
+    "tier1Standard": [
+      "**/adapters/**",
+      "**/memory-adapter/**",
+      "**/plugins/**",
+      "**/api/**",
+      "packages/core/**"
+    ]
+  },
+  "maxDiffLines": 250
+}

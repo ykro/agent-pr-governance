@@ -1,0 +1,159 @@
+# agent-pr-governance
+
+When your whole team writes code with AI, generating diffs stops being the bottleneck—reviewing them without shipping regressions becomes the bottleneck. Drop-in GitHub Actions governance blocks that sit on top of Copilot, Claude Code, Cursor, or Codex.
+
+![Agent PR Governance Pipeline](diagrams/governance-pipeline.svg)
+
+---
+
+## Why This Is Different
+
+Most teams hit a wall with existing AI review tooling: static linters never inspect runtime PR diffs, all-LLM PR bots flood pull requests with 40 comments and frontier token bills, and full agent platforms force a workflow migration. These four standalone `.mjs` blocks require Node 22+, zero Docker containers, and zero third-party npm packages.
+
+| Approach | Runtime Diff Enforcement | Deterministic `$0` Pre-Filter | Switching Cost | Typical Failure Mode |
+|---|---|---|---|---|
+| Static `agent-ready` / `CLAUDE.md` checkers | No (repo hygiene only) | Yes | Low | Passes repo checks while agents still ship `@ts-ignore` or weakened tests |
+| All-LLM PR review bots | Yes | No | Low | 40 noisy comments per PR, frontier token bills on trivial diffs |
+| Full agent platform replacements | Yes | Varies | High | Forces teams off Copilot, Claude Code, Cursor, or Codex |
+| **`agent-pr-governance`** | **Yes (GitHub Actions)** | **Yes (Blocks 01–03 at `$0`)** | **Zero (drop-in `.mjs`)** | **Requires maintaining `ARCHITECTURE.md` invariants** |
+
+---
+
+## 10-Second Local Proof (`$0` API Keys)
+
+Run Blocks 01, 02, and 03 against a realistic sneaky pull request diff (raw SQL template interpolation, `@ts-ignore`, an excuse comment, a `.skip()` call, a removed assertion, and an `auth/` path change):
+
+```bash
+npm run demo
+```
+
+Real output:
+
+```text
+====================================================================
+  agent-pr-governance · 10-Second Deterministic Demo ($0 API keys)
+====================================================================
+PR Title : fix(auth): speed up session lookup for legacy users
+Files    : src/auth/session-lookup.ts, tests/auth/session-lookup.test.ts
+Diff Size: 13 lines (+6 / -7)
+
+[Block 01 · Anti-Weed]         BLOCKED (3 violation(s))
+  - src/auth/session-lookup.ts:14 [no-excuse-comment] Disallowed LLM excuse comment
+  - src/auth/session-lookup.ts:15 [no-suppression] Disallowed type or lint suppression directive
+  - src/auth/session-lookup.ts:16 [no-raw-sql-interpolation] Raw template interpolation inside SQL query
+
+[Block 02 · Untouchable Tests] BLOCKED (3 violation(s))
+  - tests/auth/session-lookup.test.ts [skipped-or-focused-test] Added skipped or focused test directive
+  - tests/auth/session-lookup.test.ts [untouchable-test-oracle] Modified or removed existing test line during a bugfix (add a new regression test instead)
+  - tests/auth/session-lookup.test.ts [removed-assertions] Removed 1 net test assertion(s)
+
+[Block 03 · Risk Router]       TIER2_CRITICAL (required reviewers: 2, auto-merge: false)
+  - Labels : risk:tier2_critical
+  - Reasons: critical path match (src/auth/session-lookup.ts, tests/auth/session-lookup.test.ts); high-risk keywords (auth)
+
+--------------------------------------------------------------------
+Result: PR BLOCKED in CI (6 deterministic violation(s) caught in 2ms at $0.00).
+Senior engineer time spent reading this PR: 0 minutes.
+--------------------------------------------------------------------
+```
+
+Run the automated test suite across all four blocks:
+
+```bash
+npm test
+```
+
+---
+
+## 4 Independent Drop-In Blocks
+
+Adopt one block or all four. Each block ships as a standalone `.mjs` script with a copy-paste GitHub Actions workflow (`workflow.example.yml`).
+
+| Block | Cost | Runtime | What It Enforces | Install |
+|---|---:|---:|---|---|
+| [`01-anti-weed`](blocks/01-anti-weed/) | `$0` | `<2s` | Rejects `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, raw SQL template interpolation, LLM excuse comments, and oversized PRs (`>250` lines) | Copy [`workflow.example.yml`](blocks/01-anti-weed/workflow.example.yml) |
+| [`02-untouchable-tests`](blocks/02-untouchable-tests/) | `$0` | `<1s` | Rejects deleted test files, `.skip`/`.only` calls, net removed assertions, and edits to existing tests during bugfixes (exempts pure additive `import` expansions) | Copy [`workflow.example.yml`](blocks/02-untouchable-tests/workflow.example.yml) |
+| [`03-risk-router`](blocks/03-risk-router/) | `$0` | `<1s` | Classifies PRs into `tier0_low`, `tier1_standard`, or `tier2_critical` (2 reviewers required, auto-merge disabled) via `.governance/risk-rules.json` | Copy [`workflow.example.yml`](blocks/03-risk-router/workflow.example.yml) |
+| [`04-hybrid-judge-cascade`](blocks/04-hybrid-judge-cascade/) | `$0.0023` -> `$0.0115` | `~6s` | Skips `<40`-line trivial diffs, runs `Gemini Hydrogen` first, escalates to `Claude Sonnet 5.5` on failure or critical risk, enforces Cross-Family Guard, a 5-nit cap, fail-closed policy, and direct Gemini/Anthropic APIs | Copy [`workflow.example.yml`](blocks/04-hybrid-judge-cascade/workflow.example.yml) |
+
+### 2-Minute GitHub Actions Install
+
+**Block 01 — Anti-Weed (`$0`)** ([docs](blocks/01-anti-weed/README.md))
+```yaml
+- name: Anti-Weed Guardrails
+  run: node .github/scripts/check-guardrails.mjs --base origin/${{ github.base_ref }} --max-diff-lines 250
+```
+
+**Block 02 — Untouchable Tests (`$0`)** ([docs](blocks/02-untouchable-tests/README.md))
+```yaml
+- name: Untouchable Test Oracle
+  run: node .github/scripts/check-untouchable-tests.mjs --base origin/${{ github.base_ref }} --bugfix
+```
+
+**Block 03 — Risk Router (`$0`)** ([docs](blocks/03-risk-router/README.md))
+```yaml
+- name: PR Risk Router
+  run: node .github/scripts/route-pr-risk.mjs --base origin/${{ github.base_ref }} --title "${{ github.event.pull_request.title }}"
+```
+
+**Block 04 — Hybrid Judge Cascade (`GEMINI_API_KEY` + `ANTHROPIC_API_KEY`)** ([docs](blocks/04-hybrid-judge-cascade/README.md))
+```yaml
+- name: Hybrid Judge Cascade
+  env:
+    GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+    ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+  run: node .github/scripts/judge-pr.mjs --base origin/${{ github.base_ref }} --coder-model "${{ vars.CODER_MODEL || 'anthropic/claude-sonnet-5-5' }}"
+```
+
+---
+
+## Empirical Evidence
+
+### 1. Blind `N=3` Pilot on `better-auth/better-auth`
+
+We ran an honest `N=3` blind pilot against three historical bugfix PRs (`#13485`, `#13492`, `#13493`) from [`better-auth/better-auth`](https://github.com/better-auth/better-auth) with official human regression tests hidden until final scoring. Full methodology and structured outputs live in [`benchmarks/better-auth/README.md`](benchmarks/better-auth/README.md).
+
+| PR | Domain | Internal CI | Guardrails (`$0`) | Hybrid Judge | Hidden Oracle | Diff | Judge Cost | Total Est. Cost |
+|---|---|---:|---:|---|---|---:|---:|---:|
+| `#13485` | Memory adapter `AND`/`OR` filters | PASS (`24/24`) | FAIL (import edit*) | FAIL (`70`, `Hydrogen -> Sonnet 5.5`) | **PASS** (`27/27`) | 118 | `$0.0556` | `$0.3391` |
+| `#13492` | Legacy RSA keys in JWT (`RS256`) | PASS (`143/143`) | FAIL (fixture edit) | FAIL (`40`, `Hydrogen` fallback) | **PASS** (`143/143`) | 134 | `$0.0210` | `$0.7635` |
+| `#13493` | Captcha verification under `basePath` | PASS (`57/57`) | PASS | PASS (`98`, `Hydrogen` fallback) | **FAIL** (`59/61`) | 207 | `$0.0291` | `$0.6679` |
+| **Total** | **3 historical PRs** | **3/3** | **1/3** | **1/3** | **2/3** | 459 | **`$0.1057`** | **`$1.7704`** |
+
+\*The `#13485` import false positive directly motivated the additive `import` exemption now built into Block 02.
+
+Key takeaways from the pilot:
+- **Green CI is not enough (`#13493`):** Internal Vitest checks passed `57/57`, guardrails passed, and Level 1 scored `98/100`, yet the hidden human oracle caught 2 routing edge-case failures (duplicate slashes returning `400` instead of `404`).
+- **Fail-closed escalation prevents silent blind spots:** On `#13493`, `RiskRouter` flagged `captcha/` as `tier2_critical`, but an empty Level 2 response fell back to Level 1 in the prototype. Block 04 enforces fail-closed behavior (`pass: false`, `score: 0`) so a missing senior verdict never merges a critical PR.
+- **Anti-leakage hygiene:** In the initial dry run, the coding agent spotted `pr-13493` in its checkout path and called `webfetch` on GitHub PR URLs. We discarded tainted runs, disabled web tools, moved checkouts to opaque paths, and verified `0` leakage calls across all 3 final runs.
+
+### 2. 5-Model Adversarial Judge Benchmark (4 Seeded Bugs)
+
+We evaluated five judge models against four seeded production bugs (race condition, SQL injection, silent error swallowing, and broken auth boundary) using the same clean-context rubric:
+
+| Judge Model | Bugs Caught | Cost per PR | Relative Cost vs. Opus | Role in Block 04 Cascade |
+|---|---:|---:|---:|---|
+| **Gemini Hydrogen** | **4/4** | **`$0.0023`** | **36.5x cheaper** | Level 1 default judge |
+| **Claude Sonnet 5.5** | **4/4** | **`$0.0115`** | **7.3x cheaper** | Level 2 senior escalation |
+| Gemini Neon | 4/4 | `$0.0184` | 4.6x cheaper | Optional Level 2 backup |
+| Gemini Carbon | 4/4 | `$0.0209` | 4.0x cheaper | Optional Level 2 backup |
+| Claude Opus 5.5 | 4/4 | `$0.0840` | 1.0x baseline | Frontier reference |
+
+---
+
+## Repository Standards
+
+Scripts catch mechanical shortcuts; written contracts prevent architectural drift. Drop these two templates into your repository before scaling AI-generated PRs:
+
+- [`standards/ARCHITECTURE.template.md`](standards/ARCHITECTURE.template.md) — Module ownership, executable business invariants, forbidden patterns, `<60s` CI budgets, and deterministic seed/reset steps.
+- [`standards/IMPOSSIBLE.template.md`](standards/IMPOSSIBLE.template.md) — Living hard-task suite for testing coding and judge models before changing production workflows.
+
+---
+
+## Hardening Sprints
+
+Need these guardrails calibrated to a private monorepo? We run focused 2-week private-repo hardening sprints covering adversarial PR stress-testing, `ARCHITECTURE.md` invariant authoring, sub-60s CI governance setup, and a clean handoff to your tech leads. Open an issue or reach out via the repository profile to scope a sprint.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

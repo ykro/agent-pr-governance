@@ -1,0 +1,69 @@
+name: Governance · PR Risk Router
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  risk-router:
+    runs-on: ubuntu-latest
+    outputs:
+      risk_tier: ${{ steps.route.outputs.risk_tier }}
+      required_reviewers: ${{ steps.route.outputs.required_reviewers }}
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Classify PR Risk
+        id: route
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          node .github/scripts/route-pr-risk.mjs \
+            --base "origin/$BASE_REF" \
+            --json
+
+      - name: Apply Risk Label
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        env:
+          RISK_LABEL: ${{ steps.route.outputs.risk_label }}
+        with:
+          script: |
+            const targetLabel = process.env.RISK_LABEL;
+            const { data: existingLabels } = await github.rest.issues.listLabelsOnIssue({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            for (const existing of existingLabels) {
+              if (existing.name.startsWith('risk:') && existing.name !== targetLabel) {
+                await github.rest.issues.removeLabel({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: context.issue.number,
+                  name: existing.name,
+                });
+              }
+            }
+            if (targetLabel && !existingLabels.some((l) => l.name === targetLabel)) {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                labels: [targetLabel],
+              });
+            }

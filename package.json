@@ -1,0 +1,23 @@
+{
+  "name": "agent-pr-governance",
+  "version": "0.1.0",
+  "description": "Four drop-in CI governance blocks that filter, scope, and evaluate AI-generated pull requests before a senior engineer spends a minute reviewing them.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test blocks/*/*.test.mjs",
+    "demo": "node scripts/demo-break.mjs"
+  },
+  "keywords": [
+    "github-actions",
+    "code-review",
+    "ai-agents",
+    "ci-cd",
+    "governance",
+    "llm-judge",
+    "guardrails"
+  ]
+}

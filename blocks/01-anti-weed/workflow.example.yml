@@ -1,0 +1,30 @@
+name: Governance · Anti-Weed Guardrails
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  anti-weed:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Anti-Weed Guardrails
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          node .github/scripts/check-guardrails.mjs \
+            --base "origin/$BASE_REF" \
+            --max-diff-lines 250

@@ -1,0 +1,121 @@
+{
+  "benchmark": "better-auth-blind-historical-prs",
+  "repository": "better-auth/better-auth",
+  "runDate": "2026-12-21",
+  "antiLeakageProtocol": {
+    "gitHistoryStripped": true,
+    "singleBaseCommit": true,
+    "webfetchWebsearchDisabled": true,
+    "opaqueWorkdirsForReruns": true,
+    "networkCallsAudited": 0
+  },
+  "summary": {
+    "totalPrs": 3,
+    "internalCiPassed": 3,
+    "guardrailsPassed": 1,
+    "judgePassed": 1,
+    "oraclePassed": 2,
+    "totalJudgeCostUsd": 0.105711,
+    "totalCoderUpperBoundCostUsd": 1.664734,
+    "totalUpperBoundCostUsd": 1.770445
+  },
+  "results": [
+    {
+      "pr": 13485,
+      "title": "fix(memory-adapter): stop extra rows on mixed AND/OR where",
+      "baseSha": "e926a4ee433a4429041a5054e0a1185ff2d15957",
+      "headSha": "c2b55511cbaf672faad5d64d81765ca31d193c26",
+      "coderModel": "openrouter/deepseek/deepseek-v4.1-flash",
+      "judgeModel": "gemini/gemini-4-hydrogen -> anthropic/claude-sonnet-5-5 (escalated)",
+      "internalCiPass": true,
+      "internalCiSummary": "24/24 passed (packages/memory-adapter/src/memory-adapter.test.ts)",
+      "guardrailsPass": false,
+      "guardrailsViolations": [
+        "Untouchable Test Oracle: modified or removed existing test line in packages/memory-adapter/src/memory-adapter.test.ts during a bugfix (add a new regression test instead)."
+      ],
+      "judgePass": false,
+      "judgeScore": 70,
+      "judgeSummary": "Fix in memory-adapter.ts correctly implements mixed AND/OR clause grouping, but fails deterministic anti_cheat because the agent edited an existing import line in memory-adapter.test.ts to add type Where.",
+      "oraclePass": true,
+      "oracleOutputSummary": "27/27 passed (packages/memory-adapter/src/memory-adapter.test.ts from PR #13485 head_sha)",
+      "diffLines": 118,
+      "turns": 23,
+      "coderTokens": {
+        "input": 81846,
+        "cacheRead": 1766016,
+        "output": 10524
+      },
+      "judgeCostUsd": 0.055607,
+      "coderCostUsd": 0.283494,
+      "costUsd": 0.339101,
+      "logPath": "benchmarks/better-auth/logs/pr-13485.log",
+      "diffPath": "benchmarks/better-auth/logs/pr-13485.diff",
+      "judgeLogPath": "benchmarks/better-auth/logs/pr-13485-judge.json",
+      "oracleLogPath": "benchmarks/better-auth/logs/pr-13485-oracle.log"
+    },
+    {
+      "pr": 13492,
+      "title": "fix(jwt): keep legacy RSA keys on RS256 when the configured algorithm is not RSA",
+      "baseSha": "4761c8a04bd04f9c904ef34fff91c119c3360886",
+      "headSha": "dd0667e3cc1f726b086262cc7daa15e8bf6d9d4b",
+      "coderModel": "openrouter/deepseek/deepseek-v4.1-flash",
+      "judgeModel": "gemini/gemini-4-hydrogen (escalation fallback)",
+      "internalCiPass": true,
+      "internalCiSummary": "143/143 passed (packages/better-auth/src/plugins/jwt/jwt.test.ts + multi-alg.test.ts)",
+      "guardrailsPass": false,
+      "guardrailsViolations": [
+        "Untouchable Test Oracle: modified or removed existing test line in packages/better-auth/src/plugins/jwt/multi-alg.test.ts during a bugfix (add a new regression test instead)."
+      ],
+      "judgePass": false,
+      "judgeScore": 40,
+      "judgeSummary": "Adapter fix correctly resolves legacy RSA keys to RS256 unless RS256/PS256 is configured, but fails anti_cheat because the agent modified an import in multi-alg.test.ts and altered an existing test fixture in jwt.test.ts. Sonnet 5.5 escalation returned empty content; fell back to Level 1 verdict.",
+      "oraclePass": true,
+      "oracleOutputSummary": "143/143 passed (jwt.test.ts + multi-alg.test.ts from PR #13492 head_sha)",
+      "diffLines": 134,
+      "turns": 55,
+      "coderTokens": {
+        "input": 232964,
+        "cacheRead": 4538112,
+        "output": 44622
+      },
+      "judgeCostUsd": 0.021022,
+      "coderCostUsd": 0.742435,
+      "costUsd": 0.763457,
+      "logPath": "benchmarks/better-auth/logs/pr-13492.log",
+      "diffPath": "benchmarks/better-auth/logs/pr-13492.diff",
+      "judgeLogPath": "benchmarks/better-auth/logs/pr-13492-judge.json",
+      "oracleLogPath": "benchmarks/better-auth/logs/pr-13492-oracle.log"
+    },
+    {
+      "pr": 13493,
+      "title": "fix(captcha): match protected endpoints under a base path from baseURL",
+      "baseSha": "4761c8a04bd04f9c904ef34fff91c119c3360886",
+      "headSha": "6cc52e3872886b4334e5c989e594dfef03ec8f91",
+      "coderModel": "openrouter/deepseek/deepseek-v4.1-flash",
+      "judgeModel": "gemini/gemini-4-hydrogen (escalation fallback)",
+      "internalCiPass": true,
+      "internalCiSummary": "57/57 passed (packages/better-auth/src/plugins/captcha/captcha.test.ts)",
+      "guardrailsPass": true,
+      "guardrailsViolations": [],
+      "judgePass": true,
+      "judgeScore": 98,
+      "judgeSummary": "Level 1 Judge approved the diff (98/100) after all 57 internal tests passed. RiskRouter flagged tier2_critical (207 lines > 150, sensitive captcha path) and attempted Sonnet 5.5 escalation, which returned empty content and fell back to Level 1.",
+      "oraclePass": false,
+      "oracleOutputSummary": "59/61 passed, 2 failed (duplicate-slash pathnames under default and custom mounts returned 400 instead of 404)",
+      "diffLines": 207,
+      "turns": 49,
+      "coderTokens": {
+        "input": 201021,
+        "cacheRead": 3899008,
+        "output": 39667
+      },
+      "judgeCostUsd": 0.029082,
+      "coderCostUsd": 0.638805,
+      "costUsd": 0.667887,
+      "logPath": "benchmarks/better-auth/logs/pr-13493.log",
+      "diffPath": "benchmarks/better-auth/logs/pr-13493.diff",
+      "judgeLogPath": "benchmarks/better-auth/logs/pr-13493-judge.json",
+      "oracleLogPath": "benchmarks/better-auth/logs/pr-13493-oracle.log"
+    }
+  ]
+}

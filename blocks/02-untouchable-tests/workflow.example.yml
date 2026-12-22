@@ -1,0 +1,36 @@
+name: Governance · Untouchable Tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  untouchable-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run Untouchable Tests Check
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          BUGFIX_FLAG=""
+          if echo "$PR_LABELS" | grep -iqE '(^|,)(bug|bugfix)(,|$)' || echo "$PR_TITLE" | grep -iqE '^fix(\(.+\))?:'; then
+            BUGFIX_FLAG="--bugfix"
+          fi
+          node .github/scripts/check-untouchable-tests.mjs \
+            --base "origin/$BASE_REF" \
+            $BUGFIX_FLAG

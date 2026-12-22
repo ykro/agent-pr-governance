@@ -1,0 +1,45 @@
+name: Governance · Hybrid Judge Cascade
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  hybrid-judge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Classify PR Risk
+        id: risk
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          node .github/scripts/route-pr-risk.mjs \
+            --base "origin/$BASE_REF" \
+            --json
+
+      - name: Run Hybrid Judge Cascade
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          RISK_TIER: ${{ steps.risk.outputs.risk_tier }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PR_SPEC: ${{ github.event.pull_request.title }}
+        run: |
+          node .github/scripts/judge-pr.mjs \
+            --base "origin/$BASE_REF" \
+            --risk-tier "$RISK_TIER"

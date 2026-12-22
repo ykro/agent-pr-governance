@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agent PR Governance Pipeline</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:       #F8F7F4;
+      --color-ink:         #1E2430;
+      --color-muted:       #4F5D75;
+      --color-soft:        #7A8399;
+      --color-accent:      #D95D39;
+      --color-accent-tint: rgba(217, 93, 57, 0.08);
+      --font-sans:         'Geist', system-ui, -apple-system, sans-serif;
+      --font-serif:        'Instrument Serif', Georgia, serif;
+      --font-mono:         'Geist Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 960px; display: block; }
+
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">Architecture · GitHub Actions PR Governance</p>
+    <h1>Agent PR Governance Pipeline</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 960 424" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="governance-pipeline-title governance-pipeline-desc">
+        <title id="governance-pipeline-title">Agent PR Governance Pipeline</title>
+        <desc id="governance-pipeline-desc">GitHub Actions governance pipeline sitting on top of AI coding agents: deterministic Anti-Weed, Untouchable Tests, and Risk Router blocks at zero API cost feed into a Hybrid Judge Cascade and Human Merge Gate, with a fast-path bypass for trivial diffs under 40 lines.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#4F5D75"/>
+          </marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#D95D39"/>
+          </marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+            <polygon points="0 0, 8 3, 0 6" fill="#2E5AA8"/>
+          </marker>
+        </defs>
+
+        <!-- Clean warm editorial paper background -->
+        <rect width="100%" height="100%" fill="#F8F7F4"/>
+
+        <!-- ZONES (drawn before arrows and nodes) -->
+        <!-- Zone 1: Deterministic GitHub Actions Gates ($0) -->
+        <rect x="276" y="32" width="652" height="128" rx="8" fill="rgba(30,36,48,0.02)" stroke="rgba(30,36,48,0.12)" stroke-width="0.8"/>
+        <rect x="292" y="36" width="272" height="12" rx="2" fill="#F8F7F4"/>
+        <text x="428" y="45" fill="#4F5D75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">GITHUB ACTIONS · DETERMINISTIC GATES ($0)</text>
+
+        <!-- Zone 2: Clean-Context Judge Cascade & Merge Policy -->
+        <rect x="32" y="220" width="896" height="136" rx="8" fill="rgba(30,36,48,0.02)" stroke="rgba(30,36,48,0.12)" stroke-width="0.8"/>
+        <rect x="48" y="224" width="236" height="12" rx="2" fill="#F8F7F4"/>
+        <text x="166" y="233" fill="#4F5D75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.14em">CLEAN-CONTEXT EVALUATION &amp; MERGE</text>
+
+        <!-- ARROWS (drawn before nodes; orthogonal r=8 elbows, zero crossings, 8px label gaps) -->
+
+        <!-- 1. AI Coding Agents -> 01 Anti-Weed -->
+        <line x1="232" y1="100" x2="292" y2="100" stroke="#4F5D75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="236" y="80" width="52" height="12" rx="2" fill="#F8F7F4"/>
+        <text x="262" y="89" fill="#7A8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">PR DIFF</text>
+
+        <!-- 2. 01 Anti-Weed -> 02 Untouchable Tests -->
+        <line x1="480" y1="100" x2="508" y2="100" stroke="#4F5D75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 3. 02 Untouchable Tests -> 03 Risk Router -->
+        <line x1="696" y1="100" x2="724" y2="100" stroke="#4F5D75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- 4. 03 Risk Router (bottom x=788, y=140) -> 04 Hybrid Judge Cascade (top x=224, y=248) -->
+        <path d="M 788,140 V 184 Q 788,192 780,192 H 232 Q 224,192 224,200 V 244" fill="none" stroke="#D95D39" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <rect x="448" y="172" width="116" height="12" rx="2" fill="#F8F7F4"/>
+        <text x="506" y="181" fill="#7A8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">NON-TRIVIAL PR</text>
+
+        <!-- 5. 03 Risk Router (bottom x=852, y=140) -> Human Merge Gate (top x=852, y=248) [dashed fast-path] -->
+        <line x1="852" y1="140" x2="852" y2="244" stroke="#4F5D75" stroke-width="1" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+        <rect x="860" y="184" width="88" height="12" rx="2" fill="#F8F7F4"/>
+        <text x="904" y="193" fill="#7A8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">TRIVIAL &lt;40L</text>
+
+        <!-- 6. 04 Hybrid Judge Cascade (right x=392, y=292) -> Human Merge Gate (left x=600, y=292) -->
+        <line x1="392" y1="292" x2="596" y2="292" stroke="#D95D39" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <rect x="444" y="272" width="104" height="12" rx="2" fill="#F8F7F4"/>
+        <text x="496" y="281" fill="#7A8399" font-size="8" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.06em">VERDICT JSON</text>
+
+        <!-- NODES (drawn after arrows; 6 nodes total, max 2 coral focal nodes) -->
+
+        <!-- Node 1: AI Coding Agents (input) -->
+        <rect x="32" y="64" width="200" height="76" rx="6" fill="#F8F7F4"/>
+        <rect x="32" y="64" width="200" height="76" rx="6" fill="rgba(79,93,117,0.10)" stroke="#7A8399" stroke-width="1"/>
+        <rect x="40" y="72" width="44" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.40)" stroke-width="0.8"/>
+        <text x="62" y="81" fill="#4F5D75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">INPUT</text>
+        <text x="132" y="106" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">AI Coding Agents</text>
+        <text x="132" y="122" fill="#4F5D75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Copilot · Claude · Cursor · Codex</text>
+
+        <!-- Node 2: 01 Anti-Weed (backend) -->
+        <rect x="296" y="64" width="184" height="76" rx="6" fill="#F8F7F4"/>
+        <rect x="296" y="64" width="184" height="76" rx="6" fill="#FFFFFF" stroke="#1E2430" stroke-width="1"/>
+        <rect x="304" y="72" width="76" height="12" rx="2" fill="transparent" stroke="rgba(30,36,48,0.35)" stroke-width="0.8"/>
+        <text x="342" y="81" fill="#4F5D75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BLOCK 01 · $0</text>
+        <text x="388" y="106" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">01 Anti-Weed</text>
+        <text x="388" y="122" fill="#4F5D75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">no @ts-ignore · SQL · &lt;=250L</text>
+
+        <!-- Node 3: 02 Untouchable Tests (backend) -->
+        <rect x="512" y="64" width="184" height="76" rx="6" fill="#F8F7F4"/>
+        <rect x="512" y="64" width="184" height="76" rx="6" fill="#FFFFFF" stroke="#1E2430" stroke-width="1"/>
+        <rect x="520" y="72" width="76" height="12" rx="2" fill="transparent" stroke="rgba(30,36,48,0.35)" stroke-width="0.8"/>
+        <text x="558" y="81" fill="#4F5D75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BLOCK 02 · $0</text>
+        <text x="604" y="106" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">02 Untouchable Tests</text>
+        <text x="604" y="122" fill="#4F5D75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">no .skip · additive bugfix</text>
+
+        <!-- Node 4: 03 Risk Router (backend) -->
+        <rect x="728" y="64" width="184" height="76" rx="6" fill="#F8F7F4"/>
+        <rect x="728" y="64" width="184" height="76" rx="6" fill="#FFFFFF" stroke="#1E2430" stroke-width="1"/>
+        <rect x="736" y="72" width="76" height="12" rx="2" fill="transparent" stroke="rgba(30,36,48,0.35)" stroke-width="0.8"/>
+        <text x="774" y="81" fill="#4F5D75" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BLOCK 03 · $0</text>
+        <text x="820" y="106" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">03 Risk Router</text>
+        <text x="820" y="122" fill="#4F5D75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">tier0 · tier1 · tier2_critical</text>
+
+        <!-- Node 5: 04 Hybrid Judge Cascade (focal #1, coral) -->
+        <rect x="56" y="248" width="336" height="88" rx="6" fill="#F8F7F4"/>
+        <rect x="56" y="248" width="336" height="88" rx="6" fill="rgba(217,93,57,0.08)" stroke="#D95D39" stroke-width="1.2"/>
+        <rect x="64" y="256" width="84" height="12" rx="2" fill="transparent" stroke="rgba(217,93,57,0.45)" stroke-width="0.8"/>
+        <text x="106" y="265" fill="#D95D39" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">BLOCK 04 · LLM</text>
+        <text x="224" y="288" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">04 Hybrid Judge Cascade</text>
+        <text x="224" y="304" fill="#4F5D75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">Hydrogen $0.0023 -&gt; Sonnet $0.0115</text>
+        <text x="224" y="320" fill="#7A8399" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">cross-family · &lt;=5 nits · fail-closed</text>
+
+        <!-- Node 6: Human Merge Gate (focal #2, coral) -->
+        <rect x="600" y="248" width="304" height="88" rx="6" fill="#F8F7F4"/>
+        <rect x="600" y="248" width="304" height="88" rx="6" fill="rgba(217,93,57,0.08)" stroke="#D95D39" stroke-width="1.2"/>
+        <rect x="608" y="256" width="76" height="12" rx="2" fill="transparent" stroke="rgba(217,93,57,0.45)" stroke-width="0.8"/>
+        <text x="646" y="265" fill="#D95D39" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">FINAL GATE</text>
+        <text x="752" y="288" fill="#1E2430" font-size="12" font-weight="600" font-family="'Geist', sans-serif" text-anchor="middle">Human Merge Gate</text>
+        <text x="752" y="304" fill="#4F5D75" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">tier2: 2 reviewers · no auto-merge</text>
+        <text x="752" y="320" fill="#7A8399" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">ARCHITECTURE.md invariants enforced</text>
+
+        <!-- LEGEND STRIP (horizontal bottom bar) -->
+        <line x1="32" y1="380" x2="928" y2="380" stroke="rgba(30,36,48,0.12)" stroke-width="0.8"/>
+        <text x="32" y="400" fill="#4F5D75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.14em">LEGEND</text>
+
+        <!-- Legend item 1: Input -->
+        <rect x="116" y="391" width="16" height="12" rx="2" fill="rgba(79,93,117,0.10)" stroke="#7A8399" stroke-width="1"/>
+        <text x="140" y="400" fill="#4F5D75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.06em">AGENT INPUT</text>
+
+        <!-- Legend item 2: Deterministic -->
+        <rect x="268" y="391" width="16" height="12" rx="2" fill="#FFFFFF" stroke="#1E2430" stroke-width="1"/>
+        <text x="292" y="400" fill="#4F5D75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.06em">DETERMINISTIC ($0)</text>
+
+        <!-- Legend item 3: Focal / Judge -->
+        <rect x="468" y="391" width="16" height="12" rx="2" fill="rgba(217,93,57,0.08)" stroke="#D95D39" stroke-width="1.2"/>
+        <text x="492" y="400" fill="#4F5D75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.06em">CASCADE &amp; MERGE GATE</text>
+
+        <!-- Legend item 4: Fast-path -->
+        <line x1="680" y1="397" x2="704" y2="397" stroke="#4F5D75" stroke-width="1" stroke-dasharray="5,4"/>
+        <text x="712" y="400" fill="#4F5D75" font-size="8" font-family="'Geist Mono', monospace" letter-spacing="0.06em">FAST-PATH (&lt;40L, $0)</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>

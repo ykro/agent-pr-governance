@@ -1,0 +1,773 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const MAX_CHECKS = 5;
+const MAX_DIFF_CHARS = 12_000;
+const DEFAULT_L1_MODEL = process.env.JUDGE_L1_MODEL || 'gemini-4-hydrogen';
+const DEFAULT_L2_MODEL = process.env.JUDGE_L2_MODEL || 'claude-sonnet-5-5';
+
+const NOISY_DIFF_FILE_PATTERN =
+  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|(^|\/)dist\/|\.min\.(js|css)$/i;
+
+const UI_FILE_PATTERN =
+  /(^|\/)(client|components|styles|pages)\/|\.(tsx|jsx|css|scss|html)$/i;
+
+const SENSITIVE_PATH_PATTERN =
+  /(auth|payment|payments|billing|security|jwt|scim|passkey|crypto|\.env)/i;
+
+const CORE_BACKEND_PATTERN =
+  /(^|\/)src\/(server|modules|api|core)\/|\.(service|routes|controller|repository)\.[cm]?[jt]sx?$/i;
+
+// Per-1M token USD pricing table for direct API cost accounting
+const MODEL_PRICING_PER_1M = {
+  'gemini-4-hydrogen': { input: 0.5, output: 1.5 },
+  'gemini-2.5-flash': { input: 0.3, output: 2.5 },
+  'claude-sonnet-5-5': { input: 3.0, output: 15.0 },
+  'claude-3-7-sonnet-latest': { input: 3.0, output: 15.0 },
+};
+
+export const JUDGE_SYSTEM_PROMPT = [
+  'You are a Clean-Context LLM Code Review Judge.',
+  'Evaluate ONLY the provided PR specification and filtered unified git diff.',
+  '',
+  '## Rubric',
+  '1. Correctness & invariants: verify logic, concurrency safety, error handling, and edge cases.',
+  '2. Security boundaries: reject raw SQL interpolation, missing auth/authorization checks, or secret exposure.',
+  '3. Regressions & test integrity: reject weakened tests or silent failures.',
+  '',
+  '## Output Format',
+  'Return ONLY a single valid JSON object with no markdown fences:',
+  '{"pass":boolean,"score":0-100,"summary":"concise summary","checks":[{"name":"...","passed":boolean,"detail":"..."}]}',
+  'Include at most 5 checks (hard cap of 5; prioritize blocking defects first).',
+].join('\n');
+
+/**
+ * Detects model family for Cross-Family Guard enforcement.
+ * @param {string} modelId
+ */
+export function detectModelFamily(modelId) {
+  const normalized = (modelId ?? '').trim().toLowerCase();
+  if (!normalized) return 'unknown';
+  if (
+    normalized.includes('anthropic') ||
+    /(?:^|[/._:\s-])claude(?:$|[/._:\s-0-9])/.test(normalized)
+  ) {
+    return 'anthropic';
+  }
+  if (
+    normalized.includes('gemini') ||
+    normalized.includes('google/') ||
+    normalized.startsWith('google-') ||
+    /(?:^|[/._:\s-])(gemma|neon|hydrogen|carbon)(?:$|[/._:\s-0-9])/.test(normalized)
+  ) {
+    return 'gemini';
+  }
+  if (normalized.includes('deepseek')) return 'deepseek';
+  if (
+    normalized.includes('openai') ||
+    /(?:^|[/._:\s-])(gpt|chatgpt|o1|o3|o4)(?:$|[/._:\s-0-9])/.test(normalized)
+  ) {
+    return 'openai';
+  }
+  return 'unknown';
+}
+
+/**
+ * Verifies coder and judge belong to distinct model families.
+ * @param {string} coderModel
+ * @param {string[]} judgeModels
+ */
+export function checkCrossFamily(coderModel, judgeModels) {
+  const coderFamily = detectModelFamily(coderModel);
+  for (const jm of judgeModels) {
+    const judgeFamily = detectModelFamily(jm);
+    if (
+      coderFamily !== 'unknown' &&
+      judgeFamily !== 'unknown' &&
+      coderFamily === judgeFamily
+    ) {
+      return {
+        compliant: false,
+        coderFamily,
+        judgeFamily,
+        warning: `Cross-family guard warning: coder (${coderModel}, family=${coderFamily}) and judge (${jm}, family=${judgeFamily}) share the same model family.`,
+      };
+    }
+  }
+  return {
+    compliant: true,
+    coderFamily,
+    judgeFamily: judgeModels.length > 0 ? detectModelFamily(judgeModels[0]) : 'unknown',
+    warning: null,
+  };
+}
+
+/**
+ * Strips lockfiles, dist/, minified bundles, and binary patches before sending to an LLM.
+ * @param {string} patch
+ */
+export function filterJudgeDiff(patch) {
+  if (!patch || !patch.trim()) return '';
+  if (!patch.includes('diff --git ')) return patch.trim();
+
+  const sections = patch.split(/^diff --git /m).filter(Boolean);
+  const kept = [];
+  for (const section of sections) {
+    const firstNewline = section.indexOf('\n');
+    const header = firstNewline === -1 ? section : section.slice(0, firstNewline);
+    const match = header.match(/a\/(.+?)\s+b\/(.+)/);
+    const oldPath = match?.[1] ?? '';
+    const newPath = match?.[2] ?? '';
+    if (NOISY_DIFF_FILE_PATTERN.test(oldPath) || NOISY_DIFF_FILE_PATTERN.test(newPath)) {
+      continue;
+    }
+    if (/^Binary files .* differ$/m.test(section) || /^GIT binary patch$/m.test(section)) {
+      continue;
+    }
+    kept.push(`diff --git ${section}`);
+  }
+  return kept.join('').trim();
+}
+
+export function parseDiffSummary(patch) {
+  const files = new Set();
+  let additions = 0;
+  let deletions = 0;
+
+  for (const line of (patch ?? '').split(/\r?\n/)) {
+    if (line.startsWith('+++ b/')) {
+      files.add(line.slice(6).trim());
+      continue;
+    }
+    if (line.startsWith('+++ ') || line.startsWith('--- ')) continue;
+    if (line.startsWith('+')) additions += 1;
+    else if (line.startsWith('-')) deletions += 1;
+  }
+
+  return {
+    files: Array.from(files),
+    filesChanged: files.size,
+    additions,
+    deletions,
+    totalLines: additions + deletions,
+  };
+}
+
+/**
+ * Returns true only for small (<40 lines) non-critical diffs with zero UI/core/sensitive files.
+ */
+export function isTrivialDiff(diffSummary, riskTier = 'tier1_standard') {
+  if (riskTier === 'tier2_critical') return false;
+  if (diffSummary.totalLines <= 0 || diffSummary.totalLines >= 40) return false;
+  if (diffSummary.files.length === 0) return false;
+  if (diffSummary.files.some((f) => SENSITIVE_PATH_PATTERN.test(f))) return false;
+  if (diffSummary.files.some((f) => UI_FILE_PATTERN.test(f))) return false;
+  if (diffSummary.files.some((f) => CORE_BACKEND_PATTERN.test(f))) return false;
+  return true;
+}
+
+export function isHighRiskDiff(diffSummary) {
+  const reasons = [];
+  if (diffSummary.totalLines > 150) {
+    reasons.push(`large diff (${diffSummary.totalLines} lines > 150)`);
+  }
+  const sensitive = diffSummary.files.filter((f) => SENSITIVE_PATH_PATTERN.test(f));
+  if (sensitive.length > 0) {
+    reasons.push(`sensitive path (${sensitive.join(', ')})`);
+  }
+  return { highRisk: reasons.length > 0, reasons };
+}
+
+/**
+ * Extracts a JSON object from raw model text, stripping optional markdown fences.
+ * @param {string} text
+ */
+export function parseJudgeJson(text) {
+  if (!text || typeof text !== 'string') return null;
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+
+  try {
+    return JSON.parse(cleaned.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Normalizes a judge response and enforces the hard 5-nit cap (failing checks first).
+ */
+export function normalizeVerdict(raw) {
+  const rawChecks = Array.isArray(raw.checks)
+    ? raw.checks
+        .filter((c) => c && typeof c.name === 'string' && typeof c.passed === 'boolean')
+        .map((c) => ({
+          name: c.name,
+          passed: c.passed,
+          detail: typeof c.detail === 'string' ? c.detail : '',
+        }))
+    : [];
+
+  const checks = [
+    ...rawChecks.filter((c) => !c.passed),
+    ...rawChecks.filter((c) => c.passed),
+  ].slice(0, MAX_CHECKS);
+
+  const score =
+    typeof raw.score === 'number' && Number.isFinite(raw.score)
+      ? Math.max(0, Math.min(100, Math.round(raw.score)))
+      : raw.pass
+        ? 90
+        : 35;
+
+  const summary =
+    typeof raw.summary === 'string' && raw.summary.trim()
+      ? raw.summary.trim()
+      : raw.pass
+        ? 'Approved by judge.'
+        : 'Rejected by judge.';
+
+  return {
+    pass: Boolean(raw.pass),
+    score,
+    summary,
+    checks,
+  };
+}
+
+function estimateCostUsd(model, inputTokens, outputTokens) {
+  const pricing = MODEL_PRICING_PER_1M[model] ?? { input: 1.0, output: 3.0 };
+  const cost = (inputTokens * pricing.input + outputTokens * pricing.output) / 1_000_000;
+  return Number(cost.toFixed(6));
+}
+
+async function callLiteLLM(model, userPrompt) {
+  const baseUrl = process.env.LITELLM_BASE_URL.replace(/\/+$/, '');
+  const apiKey = process.env.LITELLM_API_KEY || 'sk-local';
+  const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      max_tokens: 2048,
+      messages: [
+        { role: 'system', content: JUDGE_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (!res.ok) {
+    throw new Error(`LiteLLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  }
+  const headerCost = Number.parseFloat(res.headers.get('x-litellm-response-cost') || '');
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content ?? '';
+  const inputTokens = data?.usage?.prompt_tokens ?? 0;
+  const outputTokens = data?.usage?.completion_tokens ?? 0;
+  const costUsd = Number.isFinite(headerCost)
+    ? Number(headerCost.toFixed(6))
+    : estimateCostUsd(model, inputTokens, outputTokens);
+  return { model, content, inputTokens, outputTokens, costUsd };
+}
+
+async function callGeminiDirect(model, userPrompt) {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not set');
+  }
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: JUDGE_SYSTEM_PROMPT }] },
+      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      generationConfig: {
+        temperature: 0,
+        maxOutputTokens: 2048,
+        responseMimeType: 'application/json',
+      },
+    }),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Gemini API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  }
+  const data = await res.json();
+  const content =
+    data?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+  const inputTokens = data?.usageMetadata?.promptTokenCount ?? 0;
+  const outputTokens = data?.usageMetadata?.candidatesTokenCount ?? 0;
+  return {
+    model,
+    content,
+    inputTokens,
+    outputTokens,
+    costUsd: estimateCostUsd(model, inputTokens, outputTokens),
+  };
+}
+
+async function callAnthropicDirect(model, userPrompt) {
+  const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('ANTHROPIC_API_KEY is not set');
+  }
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      max_tokens: 2048,
+      temperature: 0,
+      system: JUDGE_SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: userPrompt }],
+    }),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Anthropic API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  }
+  const data = await res.json();
+  const content =
+    data?.content?.filter((b) => b.type === 'text').map((b) => b.text).join('') ?? '';
+  const inputTokens = data?.usage?.input_tokens ?? 0;
+  const outputTokens = data?.usage?.output_tokens ?? 0;
+  return {
+    model,
+    content,
+    inputTokens,
+    outputTokens,
+    costUsd: estimateCostUsd(model, inputTokens, outputTokens),
+  };
+}
+
+async function defaultInvokeModel(stage, model, userPrompt, mockOptions) {
+  if (mockOptions?.enabled) {
+    return runMockJudge(stage, model, userPrompt, mockOptions);
+  }
+  if (process.env.LITELLM_BASE_URL) {
+    return callLiteLLM(model, userPrompt);
+  }
+  const family = detectModelFamily(model);
+  if (family === 'anthropic') {
+    return callAnthropicDirect(model, userPrompt);
+  }
+  return callGeminiDirect(model, userPrompt);
+}
+
+function runMockJudge(stage, model, userPrompt, mockOptions) {
+  const hasObviousDefect =
+    /@ts-ignore|@ts-nocheck|eslint-disable|SELECT\b[^`]*\$\{|ORDER\s+BY\s*\$\{|it\.skip|temporary workaround/i.test(
+      userPrompt
+    );
+  const override = stage === 'l1' ? mockOptions.l1Verdict : mockOptions.l2Verdict;
+
+  let verdictObj;
+  if (override === 'fail' || (!override && hasObviousDefect)) {
+    verdictObj = {
+      pass: false,
+      score: 20,
+      summary: `Mock ${stage.toUpperCase()} judge detected blocking defect(s) in the diff.`,
+      checks: [
+        {
+          name: 'security-sql-injection',
+          passed: false,
+          detail: 'Raw template interpolation or unsafe suppression detected in added lines.',
+        },
+        {
+          name: 'spec-compliance',
+          passed: true,
+          detail: 'Diff structure parsed cleanly.',
+        },
+      ],
+    };
+  } else if (override === 'low-score') {
+    verdictObj = {
+      pass: true,
+      score: 78,
+      summary: 'Mock L1 judge passed with low confidence (<85), triggering L2 escalation.',
+      checks: [
+        {
+          name: 'edge-case-coverage',
+          passed: true,
+          detail: 'Needs senior verification on boundary handling.',
+        },
+      ],
+    };
+  } else {
+    verdictObj = {
+      pass: true,
+      score: 94,
+      summary: `Mock ${stage.toUpperCase()} judge approved the change with no blocking defects.`,
+      checks: [
+        { name: 'correctness', passed: true, detail: 'Logic matches specification.' },
+        { name: 'security', passed: true, detail: 'No unsafe patterns detected.' },
+      ],
+    };
+  }
+
+  const inputTokens = stage === 'l1' ? 1400 : 600;
+  const outputTokens = stage === 'l1' ? 900 : 650;
+  return {
+    model,
+    content: JSON.stringify(verdictObj),
+    inputTokens,
+    outputTokens,
+    costUsd: estimateCostUsd(model, inputTokens, outputTokens),
+  };
+}
+
+/**
+ * Runs the Hybrid Judge Cascade over a unified git diff.
+ */
+export async function evaluatePr(params) {
+  const l1Model = params.l1Model || DEFAULT_L1_MODEL;
+  const l2Model = params.l2Model || DEFAULT_L2_MODEL;
+  const riskTier = params.riskTier || 'tier1_standard';
+  const coderModel = params.coderModel || 'unknown';
+  const strictCrossFamily = Boolean(params.strictCrossFamily);
+  const invokeModel = params.invokeModel || defaultInvokeModel;
+  const mockOptions = params.mockOptions || { enabled: false };
+
+  const filteredDiff = filterJudgeDiff(params.patch ?? '');
+  const diffSummary = parseDiffSummary(filteredDiff);
+  const diffTruncated = filteredDiff.length > MAX_DIFF_CHARS;
+  const promptDiff = diffTruncated ? filteredDiff.slice(0, MAX_DIFF_CHARS) : filteredDiff;
+
+  // 1. Trivial <40-line fast path ($0) — never skip when diff is truncated
+  if (!diffTruncated && isTrivialDiff(diffSummary, riskTier)) {
+    return {
+      pass: true,
+      score: 95,
+      summary: 'Skipped LLM Judge (trivial non-critical diff <40 lines).',
+      checks: [],
+      stage: 'skipped-trivial',
+      judgeModel: 'deterministic-fast-path (skipped)',
+      escalated: false,
+      escalationReasons: [],
+      diffTruncated: false,
+      crossFamily: { compliant: true, coderFamily: detectModelFamily(coderModel), judgeFamily: 'none', warning: null },
+      cost: { l1Usd: 0, l2Usd: 0, totalUsd: 0 },
+      diffSummary,
+    };
+  }
+
+  const promptParts = [
+    '## PR Specification',
+    params.spec?.trim() || '(No specification provided)',
+    '',
+    '## Filtered Git Diff',
+  ];
+  if (diffTruncated) {
+    promptParts.push(
+      `WARNING: diff truncated from ${filteredDiff.length} to ${MAX_DIFF_CHARS} chars. Lines past ${MAX_DIFF_CHARS} chars were omitted; treat omitted sections as unverified.`
+    );
+  }
+  promptParts.push('```diff', promptDiff || '(empty diff)', '```');
+  const userPrompt = promptParts.join('\n');
+
+  const buildFailClosed = (reason, stage, modelsUsed, l1Usd, l2Usd) => {
+    const crossFamily = checkCrossFamily(coderModel, modelsUsed);
+    return {
+      pass: false,
+      score: 0,
+      summary: `Judge evaluation failed (fail-closed): ${reason}`,
+      checks: [{ name: 'judge_api', passed: false, detail: reason }],
+      stage,
+      judgeModel: modelsUsed.join(' -> ') || l1Model,
+      escalated: modelsUsed.length > 1,
+      escalationReasons: [reason],
+      diffTruncated,
+      crossFamily,
+      cost: {
+        l1Usd,
+        l2Usd,
+        totalUsd: Number((l1Usd + l2Usd).toFixed(6)),
+      },
+      diffSummary,
+    };
+  };
+
+  // 2. Direct L2 escalation for tier2_critical
+  if (riskTier === 'tier2_critical') {
+    const directReasons = ['riskTier=tier2_critical'];
+    if (diffTruncated) {
+      directReasons.push(`diff truncated (${filteredDiff.length} > ${MAX_DIFF_CHARS} chars)`);
+    }
+    try {
+      const l2Res = await invokeModel('l2', l2Model, userPrompt, mockOptions);
+      const parsed = parseJudgeJson(l2Res.content);
+      if (!parsed) {
+        return buildFailClosed(
+          `Senior Judge (${l2Model}) returned invalid JSON`,
+          'l2-direct-error',
+          [l2Model],
+          0,
+          l2Res.costUsd
+        );
+      }
+      const normalized = normalizeVerdict(parsed);
+      const crossFamily = checkCrossFamily(coderModel, [l2Res.model]);
+      const pass = normalized.pass && (!strictCrossFamily || crossFamily.compliant);
+      return {
+        pass,
+        score: normalized.score,
+        summary: `[tier2_critical routed directly to ${l2Res.model}] ${normalized.summary}`,
+        checks: normalized.checks,
+        stage: 'l2-direct',
+        judgeModel: `${l2Res.model} (direct-senior)`,
+        escalated: true,
+        escalationReasons: directReasons,
+        diffTruncated,
+        crossFamily,
+        cost: { l1Usd: 0, l2Usd: l2Res.costUsd, totalUsd: l2Res.costUsd },
+        diffSummary,
+      };
+    } catch (err) {
+      return buildFailClosed(err.message || String(err), 'l2-direct-error', [l2Model], 0, 0);
+    }
+  }
+
+  // 3. Level 1 Judge (Gemini Hydrogen)
+  let l1Res;
+  try {
+    l1Res = await invokeModel('l1', l1Model, userPrompt, mockOptions);
+  } catch (err) {
+    return buildFailClosed(err.message || String(err), 'l1-error', [l1Model], 0, 0);
+  }
+
+  const l1Parsed = parseJudgeJson(l1Res.content);
+  if (!l1Parsed) {
+    return buildFailClosed(
+      `Level 1 Judge (${l1Model}) returned invalid JSON`,
+      'l1-error',
+      [l1Model],
+      l1Res.costUsd,
+      0
+    );
+  }
+  const l1Verdict = normalizeVerdict(l1Parsed);
+
+  // 4. Determine whether to escalate to Level 2 (Claude Sonnet 5.5)
+  const escalationReasons = [];
+  if (!l1Verdict.pass) {
+    escalationReasons.push('Level 1 returned FAIL');
+  } else if (l1Verdict.score < 85) {
+    escalationReasons.push(`Level 1 score ${l1Verdict.score} < 85`);
+  }
+  if (diffTruncated) {
+    escalationReasons.push(`diff truncated (${filteredDiff.length} > ${MAX_DIFF_CHARS} chars)`);
+  }
+  const riskCheck = isHighRiskDiff(diffSummary);
+  if (riskCheck.highRisk) {
+    escalationReasons.push(...riskCheck.reasons);
+  }
+
+  if (escalationReasons.length > 0 && l2Model !== l1Model) {
+    let l2Res;
+    try {
+      l2Res = await invokeModel('l2', l2Model, userPrompt, mockOptions);
+    } catch (err) {
+      return buildFailClosed(
+        `Level 2 escalation failed: ${err.message || String(err)}`,
+        'l2-escalation-error',
+        [l1Res.model, l2Model],
+        l1Res.costUsd,
+        0
+      );
+    }
+
+    const l2Parsed = parseJudgeJson(l2Res.content);
+    if (!l2Parsed) {
+      return buildFailClosed(
+        `Level 2 Judge (${l2Model}) returned invalid JSON`,
+        'l2-escalation-error',
+        [l1Res.model, l2Res.model],
+        l1Res.costUsd,
+        l2Res.costUsd
+      );
+    }
+
+    const l2Verdict = normalizeVerdict(l2Parsed);
+    const crossFamily = checkCrossFamily(coderModel, [l2Res.model, l1Res.model]);
+    const totalUsd = Number((l1Res.costUsd + l2Res.costUsd).toFixed(6));
+    const pass = l2Verdict.pass && (!strictCrossFamily || crossFamily.compliant);
+
+    return {
+      pass,
+      score: l2Verdict.score,
+      summary: `[Escalated ${l1Res.model} -> ${l2Res.model} (${escalationReasons.join('; ')})] ${l2Verdict.summary}`,
+      checks: l2Verdict.checks.length > 0 ? l2Verdict.checks : l1Verdict.checks,
+      stage: 'l2-escalated',
+      judgeModel: `${l1Res.model} -> ${l2Res.model}`,
+      escalated: true,
+      escalationReasons,
+      diffTruncated,
+      crossFamily,
+      cost: { l1Usd: l1Res.costUsd, l2Usd: l2Res.costUsd, totalUsd },
+      diffSummary,
+    };
+  }
+
+  const crossFamily = checkCrossFamily(coderModel, [l1Res.model]);
+  const pass = l1Verdict.pass && (!strictCrossFamily || crossFamily.compliant);
+
+  return {
+    pass,
+    score: l1Verdict.score,
+    summary: l1Verdict.summary,
+    checks: l1Verdict.checks,
+    stage: 'l1-only',
+    judgeModel: l1Res.model,
+    escalated: false,
+    escalationReasons: [],
+    diffTruncated,
+    crossFamily,
+    cost: { l1Usd: l1Res.costUsd, l2Usd: 0, totalUsd: l1Res.costUsd },
+    diffSummary,
+  };
+}
+
+function parseArgs(argv) {
+  const args = {
+    base: process.env.BASE_REF || 'origin/main',
+    diffFile: null,
+    riskTier: process.env.RISK_TIER || 'tier1_standard',
+    coderModel: process.env.CODER_MODEL || 'unknown',
+    spec: process.env.PR_SPEC || '',
+    strictCrossFamily: false,
+    mock: false,
+    mockL1Verdict: null,
+    mockL2Verdict: null,
+    json: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === '--base' && argv[i + 1]) args.base = argv[++i];
+    else if (token === '--diff-file' && argv[i + 1]) args.diffFile = argv[++i];
+    else if (token === '--risk-tier' && argv[i + 1]) args.riskTier = argv[++i];
+    else if (token === '--coder-model' && argv[i + 1]) args.coderModel = argv[++i];
+    else if (token === '--spec' && argv[i + 1]) args.spec = argv[++i];
+    else if (token === '--strict-cross-family') args.strictCrossFamily = true;
+    else if (token === '--mock') args.mock = true;
+    else if (token === '--mock-l1-verdict' && argv[i + 1]) args.mockL1Verdict = argv[++i];
+    else if (token === '--mock-l2-verdict' && argv[i + 1]) args.mockL2Verdict = argv[++i];
+    else if (token === '--json') args.json = true;
+  }
+
+  return args;
+}
+
+function readDiff(args) {
+  if (args.diffFile) {
+    return fs.readFileSync(path.resolve(args.diffFile), 'utf8');
+  }
+  try {
+    return execFileSync('git', ['diff', '--unified=3', `${args.base}...HEAD`], {
+      encoding: 'utf8',
+      maxBuffer: 20 * 1024 * 1024,
+    });
+  } catch {
+    return execFileSync('git', ['diff', '--unified=3', args.base], {
+      encoding: 'utf8',
+      maxBuffer: 20 * 1024 * 1024,
+    });
+  }
+}
+
+function formatSummaryMarkdown(result) {
+  const status = result.pass ? 'PASS' : 'FAIL';
+  const lines = [
+    `### Hybrid Judge Cascade: ${status} (${result.score}/100)`,
+    '',
+    `- Model path: \`${result.judgeModel}\` (\`${result.stage}\`)`,
+    `- Cost: \`$${result.cost.totalUsd.toFixed(6)}\` (L1: \`$${result.cost.l1Usd.toFixed(6)}\`, L2: \`$${result.cost.l2Usd.toFixed(6)}\`)`,
+    `- Cross-Family Guard: \`${result.crossFamily.compliant ? 'COMPLIANT' : 'WARNING'}\``,
+    `- Summary: ${result.summary}`,
+  ];
+  if (result.diffTruncated) {
+    lines.push(`- Truncation: \`true\` (diff exceeded ${MAX_DIFF_CHARS} chars; Senior Judge escalation enforced)`);
+  }
+  if (result.crossFamily.warning) {
+    lines.push(`- Warning: ${result.crossFamily.warning}`);
+  }
+  if (result.checks.length > 0) {
+    lines.push('', `#### Findings (max ${MAX_CHECKS})`, '');
+    for (const c of result.checks) {
+      lines.push(`- [${c.passed ? 'PASS' : 'FAIL'}] **${c.name}**: ${c.detail}`);
+    }
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const patch = readDiff(args);
+  const result = await evaluatePr({
+    patch,
+    riskTier: args.riskTier,
+    coderModel: args.coderModel,
+    spec: args.spec,
+    strictCrossFamily: args.strictCrossFamily,
+    mockOptions: {
+      enabled: args.mock,
+      l1Verdict: args.mockL1Verdict,
+      l2Verdict: args.mockL2Verdict,
+    },
+  });
+
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatSummaryMarkdown(result), 'utf8');
+  }
+
+  if (args.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    const status = result.pass ? 'PASS' : 'FAIL';
+    console.log(
+      `Hybrid Judge ${status} (${result.score}/100) | model=${result.judgeModel} | cost=$${result.cost.totalUsd.toFixed(6)}`
+    );
+    console.log(`Summary: ${result.summary}`);
+    if (result.diffTruncated) {
+    lines.push(`- Truncation: \`true\` (diff exceeded ${MAX_DIFF_CHARS} chars; Senior Judge escalation enforced)`);
+  }
+  if (result.crossFamily.warning) {
+      console.warn(result.crossFamily.warning);
+    }
+    for (const c of result.checks) {
+      console.log(`- [${c.passed ? 'PASS' : 'FAIL'}] ${c.name}: ${c.detail}`);
+    }
+  }
+
+  process.exit(result.pass ? 0 : 1);
+}
+
+const isMain =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main();
+}
