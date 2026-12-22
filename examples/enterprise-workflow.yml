@@ -1,0 +1,68 @@
+# Enterprise GitHub Actions workflow using the reusable composite action.
+# Copy into .github/workflows/agent-pr-governance.yml across any repository.
+#
+# Production hardening tips:
+# 1. Pin `ykro/agent-pr-governance@v1` to an immutable commit SHA once adopted.
+# 2. Set repository variable `GOVERNANCE_WARN_ONLY=true` during Week-1 shadow mode,
+#    then flip to `false` once thresholds in `.governance/config.json` are calibrated.
+# 3. Point `vars.LITELLM_BASE_URL` to your internal Vertex AI or AWS Bedrock LiteLLM
+#    gateway (see examples/vertex-ai-litellm.yaml and examples/aws-bedrock-litellm.yaml).
+
+name: Governance · Agent PR Gates
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs $0 deterministic guardrails on every PR (including external forks).
+  deterministic-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Deterministic Governance Blocks (01-03)
+        uses: ykro/agent-pr-governance@v1
+        with:
+          base-ref: ${{ github.base_ref }}
+          pr-title: ${{ github.event.pull_request.title }}
+          pr-labels: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          warn-only: ${{ vars.GOVERNANCE_WARN_ONLY || 'false' }}
+          enable-judge: 'false'
+
+  # Runs Block 04 (Hybrid Judge Cascade) only for same-repo PRs so secrets never
+  # leak to untrusted forks. Routes all diffs through your internal Vertex/Bedrock VPC proxy.
+  hybrid-judge:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    needs: deterministic-gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Full Governance Pipeline with Internal VPC Judge
+        uses: ykro/agent-pr-governance@v1
+        env:
+          LITELLM_API_KEY: ${{ secrets.LITELLM_API_KEY }}
+        with:
+          base-ref: ${{ github.base_ref }}
+          pr-title: ${{ github.event.pull_request.title }}
+          pr-labels: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          warn-only: ${{ vars.GOVERNANCE_WARN_ONLY || 'false' }}
+          enable-judge: 'true'
+          coder-model: ${{ vars.CODER_MODEL || 'unknown' }}
+          l1-model: ${{ vars.JUDGE_L1_MODEL || 'gemini-helium' }}
+          l2-model: ${{ vars.JUDGE_L2_MODEL || 'anthropic/claude-sonnet-5.6' }}
+          litellm-base-url: ${{ vars.LITELLM_BASE_URL }}

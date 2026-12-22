@@ -879,9 +879,9 @@ export async function evaluatePr(params) {
     return {
       pass: true,
       score: 95,
-      summary: 'Skipped LLM Judge (filtered diff is empty after stripping lockfiles/binaries).',
+      summary: 'No reviewable code changes (empty diff or noisy files only); skipped LLM judge.',
       checks: [],
-      stage: 'skipped-empty-filtered',
+      stage: 'skipped-empty-diff',
       judgeModel: 'deterministic-fast-path (skipped)',
       escalated: false,
       escalationReasons: [],

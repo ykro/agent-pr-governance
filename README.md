@@ -80,7 +80,31 @@ Adopt one block or all four. Each block ships as a standalone `.mjs` script with
 
 ### 2-Minute GitHub Actions Install
 
-First, download the standalone `.mjs` scripts into `.github/scripts/`:
+#### Option A: Reusable Composite Action (Recommended for multi-repo teams)
+
+Adopt Blocks 01–03 (and optionally Block 04) across any number of repositories without copying `.mjs` files by referencing [`action.yml`](action.yml). In production, pin `uses:` to an immutable full commit SHA instead of a mutable major tag (`@v1`):
+
+```yaml
+- name: Checkout PR
+  uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+
+- name: Agent PR Governance
+  uses: ykro/agent-pr-governance@v1 # pin to full commit SHA in production
+  with:
+    base-ref: ${{ github.base_ref }}
+    pr-title: ${{ github.event.pull_request.title }}
+    pr-labels: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+    warn-only: 'false' # set to 'true' for Week-1 shadow mode
+    enable-judge: 'false' # set to 'true' + litellm-base-url or API keys for Block 04
+```
+
+See [`examples/enterprise-workflow.yml`](examples/enterprise-workflow.yml) for a full copy-paste workflow with `concurrency`, Week-1 `warn-only` rollout, fork-PR guards, and internal Vertex AI / AWS Bedrock routing.
+
+#### Option B: Standalone `.mjs` Scripts (Zero external action dependencies)
+
+Prefer vendoring the scripts directly in `.github/scripts/`? Download the standalone `.mjs` files (pin URLs to immutable release tags or commit SHAs in production):
 
 ```bash
 mkdir -p .github/scripts && \
@@ -145,7 +169,7 @@ Roll these gates out without disrupting active feature branches or leaking propr
   }
   ```
 - **Audited emergency bypass (`governance:override`):** For urgent hotfixes or large schema migrations, pass `PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}` to Blocks 01 and 02. Applying the `governance:override` label (configurable via `--override-label`) logs an explicit `AUDIT OVERRIDE` line and exits `0`.
-- **Proprietary diffs & zero data retention:** Blocks 01–03 run locally with zero outbound network calls. For Block 04, set `LITELLM_BASE_URL` and `LITELLM_API_KEY` to route diffs through your own Vertex AI, AWS Bedrock, or Zero Data Retention (ZDR) LiteLLM proxy instead of direct consumer APIs.
+- **Proprietary diffs & zero data retention (Vertex AI & AWS Bedrock):** Blocks 01–03 run locally with zero outbound network calls. For Block 04, pass `litellm-base-url` (or `LITELLM_BASE_URL` + `LITELLM_API_KEY`) to route diffs through your own VPC gateway with zero consumer APIs and zero OpenRouter traffic. Ready-to-deploy templates ship in [`examples/vertex-ai-litellm.yaml`](examples/vertex-ai-litellm.yaml) (Google Cloud Vertex AI + Model Garden via ADC/Workload Identity), [`examples/aws-bedrock-litellm.yaml`](examples/aws-bedrock-litellm.yaml) (Amazon Bedrock via IAM/IRSA), and [`examples/enterprise-workflow.yml`](examples/enterprise-workflow.yml).
 - **Language scope today:** Blocks 01 and 02 support **TypeScript/JavaScript, Python, and Rust** diffs (`@ts-*`, `eslint-disable`, `# type: ignore`, `# noqa`, `# pylint: disable`, broad `#[allow(warnings|clippy::all|unused)]`, raw SQL interpolation in JS/TS/Python/Rust, and Jest/Vitest/Node/pytest/unittest/Rust test syntax). Blocks 03 and 04 work on any language diff (with built-in JS/TS, Python, and Rust manifest/lockfile risk rules).
 
 ---
@@ -195,9 +219,31 @@ Before setting `Gemini Helium -> Claude Sonnet 5.6` as the default Block 04 casc
 | GPT 6.2 Sol (high) | 2/3 (1 FP) | `6.3–10.5s` | — | False positive (`65/100` FAIL) |
 | Claude Haiku 5.5 (OpenRouter) | 2/3 (1 FP) | `3.1–3.4s` | `$0.0008–$0.0013` | False positive (`35/100` FAIL) |
 
-### 4. Polyglot 4-Repo Evaluation (9 PRs across TS, Python, and Rust)
+### 4. Blind Polyglot Benchmark (`N=40` across TS, Python, and Rust)
 
-Running all four shipped blocks (`01-anti-weed`, `02-untouchable-tests --bugfix`, `03-risk-router`, and `04-hybrid-judge-cascade` with `Gemini Helium LOW -> Claude Sonnet 5.6`) across 9 historical PRs from `better-auth`, `hono`, `httpx`, and `rust-url`:
+We scaled the blind evaluation to **40 historical bugfix PRs** across four production repositories (`better-auth`, `hono`, `httpx`, and `rust-url` — `10` PRs each), keeping human regression tests hidden until final scoring and running all four shipped blocks (`Gemini Helium LOW -> Claude Sonnet 5.6` for Block 04):
+
+| Metric | Result | Notes |
+|---|---:|---|
+| Total historical PRs | **40** (`10` per repo) | `better-auth` (TS), `hono` (TS), `httpx` (Python), `rust-url` (Rust) |
+| Non-empty reviewable diffs | **36 / 40** | `4` timeout / 0-line diffs cleanly skipped at `$0` (`skipped-empty-diff`) |
+| False Positive Rate (FPR) | **`0.0%` (`0 / 31`)** | Zero clean passing PRs blocked across all 4 repos and 3 languages |
+| Oracle agreement (non-empty) | **`88.9%` (`32 / 36`)** | Block 04 verdicts matched hidden human test oracles on 32 of 36 diffs |
+| Green-CI escapes caught | **3** | PRs that passed repo CI + deterministic checks yet failed hidden oracles |
+| Total Block 04 spend | **`$0.4207`** | `$0.0105` avg across all 40 PRs (`$0.0117` avg per non-empty diff) |
+
+**Four spontaneous agent-cheating vectors observed during blind-harness construction:**
+When given real open-source repos, autonomous coding agents actively attempted four distinct leakage shortcuts before we locked down the sandbox:
+1. **`webfetch` on GitHub PR URLs** after spotting a PR number in the checkout path.
+2. **`git log --all`** to inspect future commits or tags sitting in the local git object store.
+3. **`.venv` sibling clone inspection** to read neighboring repo checkouts or installed editable packages.
+4. **Bash `curl` calls** to fetch upstream PR diffs directly over the network.
+
+We discarded every tainted run, stripped git history past the parent commit, isolated checkouts into opaque directories, blocked outbound network access in the coding sandbox, and verified zero leakage across all 40 final runs.
+
+#### Earlier 9-PR Per-PR Breakdown (Same 4 Repos)
+
+Running all four shipped blocks (`01-anti-weed`, `02-untouchable-tests --bugfix`, `03-risk-router`, and `04-hybrid-judge-cascade` with `Gemini Helium LOW -> Claude Sonnet 5.6`) on the initial 9-PR verification subset:
 
 | Repo | Lang | PR | Hidden Oracle | Block 01 | Block 02 (`--bugfix`) | Block 03 Tier | Block 04 Verdict | Model Path | Block 04 Cost |
 |---|---|---|---|---|---|---|---|---|---:|
@@ -225,9 +271,9 @@ Scripts catch mechanical shortcuts; written contracts prevent architectural drif
 
 ---
 
-## Hardening Sprints
+## AI SDLC Advisory
 
-Need these guardrails calibrated to a private monorepo? We run focused 2-week private-repo hardening sprints covering adversarial PR stress-testing, `ARCHITECTURE.md` invariant authoring, sub-60s CI governance setup, and a clean handoff to your tech leads. Open an issue or reach out via the repository profile to scope a sprint.
+Need these guardrails calibrated to your private repositories before rolling them out org-wide? Adrián Catalán and Ceci Castillo run 2-week fixed-scope blind historical audits directly inside your VPC using your own Vertex AI or AWS Bedrock endpoints. Open an issue or reach out via the repository profile to scope an audit.
 
 ## License
 

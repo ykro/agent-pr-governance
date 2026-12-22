@@ -1,0 +1,138 @@
+name: 'Agent PR Governance'
+description: 'Drop-in CI governance blocks (Anti-Weed, Untouchable Tests, Risk Router, and optional Hybrid Judge Cascade) for AI-generated pull requests.'
+
+inputs:
+  base-ref:
+    description: 'Base git ref to diff against (branch name or commit SHA).'
+    required: false
+    default: ${{ github.base_ref }}
+  pr-title:
+    description: 'Pull request title used for risk routing and bugfix detection.'
+    required: false
+    default: ${{ github.event.pull_request.title }}
+  pr-labels:
+    description: 'Comma-separated or JSON array of PR labels (used for bugfix detection and governance:override).'
+    required: false
+    default: ''
+  warn-only:
+    description: 'Set to "true" for Week-1 shadow mode (prints violations and summaries while exiting 0).'
+    required: false
+    default: 'false'
+  enable-judge:
+    description: 'Set to "true" to run Block 04 (Hybrid Judge Cascade) after deterministic Blocks 01-03.'
+    required: false
+    default: 'false'
+  coder-model:
+    description: 'Coding agent model identifier for Cross-Family Guard checks.'
+    required: false
+    default: 'unknown'
+  l1-model:
+    description: 'Level 1 fast judge model identifier.'
+    required: false
+    default: 'gemini-helium'
+  l2-model:
+    description: 'Level 2 senior judge model identifier.'
+    required: false
+    default: 'anthropic/claude-sonnet-5.6'
+  litellm-base-url:
+    description: 'Optional LiteLLM proxy URL for Vertex AI, AWS Bedrock, or Zero Data Retention routing.'
+    required: false
+    default: ''
+
+outputs:
+  risk_tier:
+    description: 'Classified risk tier from Block 03 (tier0_low, tier1_standard, or tier2_critical).'
+    value: ${{ steps.risk-router.outputs.risk_tier }}
+  risk_label:
+    description: 'Recommended risk label from Block 03 (e.g., risk:tier2_critical).'
+    value: ${{ steps.risk-router.outputs.risk_label }}
+  required_reviewers:
+    description: 'Minimum required human reviewers from Block 03.'
+    value: ${{ steps.risk-router.outputs.required_reviewers }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+
+    - name: Resolve Base Ref
+      id: resolve-base
+      shell: bash
+      env:
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+      run: |
+        TARGET_BASE="${INPUT_BASE_REF}"
+        if [ -z "$TARGET_BASE" ]; then
+          TARGET_BASE="origin/main"
+        elif [[ "$TARGET_BASE" != origin/* ]] && git rev-parse --verify "origin/$TARGET_BASE" >/dev/null 2>&1; then
+          TARGET_BASE="origin/$TARGET_BASE"
+        fi
+        echo "base_ref=$TARGET_BASE" >> "$GITHUB_OUTPUT"
+
+    - name: Block 01 · Anti-Weed Guardrails ($0)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BASE_REF: ${{ steps.resolve-base.outputs.base_ref }}
+        PR_LABELS: ${{ inputs.pr-labels }}
+        WARN_ONLY: ${{ inputs.warn-only }}
+      run: |
+        node "$ACTION_PATH/blocks/01-anti-weed/check-guardrails.mjs" \
+          --base "$BASE_REF" \
+          --max-diff-lines 250
+
+    - name: Block 02 · Untouchable Tests ($0)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BASE_REF: ${{ steps.resolve-base.outputs.base_ref }}
+        PR_TITLE: ${{ inputs.pr-title }}
+        PR_LABELS: ${{ inputs.pr-labels }}
+        WARN_ONLY: ${{ inputs.warn-only }}
+      run: |
+        BUGFIX_ARGS=()
+        if printf '%s' "$PR_LABELS" | grep -iqE '(^|,|\[|"|\s)(bug|bugfix)(,|\]|"|\s|$)' \
+          || printf '%s' "$PR_TITLE" | grep -iqE '^fix(\(.+\))?:'; then
+          BUGFIX_ARGS=(--bugfix)
+        fi
+        node "$ACTION_PATH/blocks/02-untouchable-tests/check-untouchable-tests.mjs" \
+          --base "$BASE_REF" \
+          "${BUGFIX_ARGS[@]}"
+
+    - name: Block 03 · PR Risk Router ($0)
+      id: risk-router
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BASE_REF: ${{ steps.resolve-base.outputs.base_ref }}
+        PR_TITLE: ${{ inputs.pr-title }}
+      run: |
+        node "$ACTION_PATH/blocks/03-risk-router/route-pr-risk.mjs" \
+          --base "$BASE_REF" \
+          --title "$PR_TITLE"
+
+    - name: Block 04 · Hybrid Judge Cascade
+      if: inputs.enable-judge == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BASE_REF: ${{ steps.resolve-base.outputs.base_ref }}
+        RISK_TIER: ${{ steps.risk-router.outputs.risk_tier }}
+        PR_SPEC: ${{ inputs.pr-title }}
+        PR_LABELS: ${{ inputs.pr-labels }}
+        WARN_ONLY: ${{ inputs.warn-only }}
+        CODER_MODEL: ${{ inputs.coder-model }}
+        JUDGE_L1_MODEL: ${{ inputs.l1-model }}
+        JUDGE_L2_MODEL: ${{ inputs.l2-model }}
+        INPUT_LITELLM_BASE_URL: ${{ inputs.litellm-base-url }}
+      run: |
+        if [ -n "$INPUT_LITELLM_BASE_URL" ]; then
+          export LITELLM_BASE_URL="$INPUT_LITELLM_BASE_URL"
+        fi
+        node "$ACTION_PATH/blocks/04-hybrid-judge-cascade/judge-pr.mjs" \
+          --base "$BASE_REF" \
+          --risk-tier "$RISK_TIER" \
+          --coder-model "$CODER_MODEL"

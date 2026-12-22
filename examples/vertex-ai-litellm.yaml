@@ -1,0 +1,51 @@
+# Enterprise LiteLLM Proxy config for Google Cloud Vertex AI (Zero Consumer APIs)
+#
+# Routes Block 04 (Hybrid Judge Cascade) exclusively through Vertex AI and
+# Vertex AI Model Garden inside your GCP project using Application Default
+# Credentials (ADC) or Workload Identity Federation — zero consumer API keys
+# and zero OpenRouter traffic.
+#
+# Required environment variables on the proxy container (Cloud Run / GKE):
+#   VERTEXAI_PROJECT          - GCP project ID with Vertex AI API enabled
+#   VERTEXAI_LOCATION         - GCP region for Gemini (e.g., us-central1 or global)
+#   VERTEXAI_CLAUDE_LOCATION  - GCP region for Claude Model Garden (e.g., us-east5)
+#   LITELLM_MASTER_KEY        - Shared bearer token stored in GitHub Secrets as LITELLM_API_KEY
+#
+# Start locally or in Cloud Run:
+#   litellm --config examples/vertex-ai-litellm.yaml --port 4000
+
+model_list:
+  # Level 1 Fast Judge -> Gemini Helium on Vertex AI
+  - model_name: gemini-helium
+    litellm_params:
+      model: vertex_ai/gemini-helium
+      vertex_project: os.environ/VERTEXAI_PROJECT
+      vertex_location: os.environ/VERTEXAI_LOCATION
+      drop_params: true
+
+  # Level 2 Senior Judge -> Claude Sonnet 5.6 on Vertex AI Model Garden
+  - model_name: anthropic/claude-sonnet-5.6
+    litellm_params:
+      model: vertex_ai/claude-sonnet-5-6
+      vertex_project: os.environ/VERTEXAI_PROJECT
+      vertex_location: os.environ/VERTEXAI_CLAUDE_LOCATION
+      drop_params: true
+
+  # Alias without provider prefix for teams setting l2-model: claude-sonnet-5.6
+  - model_name: claude-sonnet-5.6
+    litellm_params:
+      model: vertex_ai/claude-sonnet-5-6
+      vertex_project: os.environ/VERTEXAI_PROJECT
+      vertex_location: os.environ/VERTEXAI_CLAUDE_LOCATION
+      drop_params: true
+
+litellm_settings:
+  drop_params: true
+  num_retries: 2
+  request_timeout: 45
+  redact_user_api_key_info: true
+  turn_off_message_logging: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: false

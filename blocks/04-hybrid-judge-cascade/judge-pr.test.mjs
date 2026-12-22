@@ -691,8 +691,29 @@ index 1111111..2222222 100644
   });
   assert.equal(emptyCalls, 0);
   assert.equal(emptyRes.pass, true);
-  assert.equal(emptyRes.stage, 'skipped-empty-filtered');
+  assert.equal(emptyRes.stage, 'skipped-empty-diff');
+  assert.equal(
+    emptyRes.summary,
+    'No reviewable code changes (empty diff or noisy files only); skipped LLM judge.'
+  );
   assert.equal(emptyRes.cost.totalUsd, 0);
+
+  const zeroLineRes = await evaluatePr({
+    patch: '',
+    riskTier: 'tier2_critical',
+    invokeModel: async () => {
+      emptyCalls += 1;
+      throw new Error('Should skip 0-line empty diff');
+    },
+  });
+  assert.equal(emptyCalls, 0);
+  assert.equal(zeroLineRes.pass, true);
+  assert.equal(zeroLineRes.stage, 'skipped-empty-diff');
+  assert.equal(
+    zeroLineRes.summary,
+    'No reviewable code changes (empty diff or noisy files only); skipped LLM judge.'
+  );
+  assert.equal(zeroLineRes.cost.totalUsd, 0);
 });
 
 test('fetchWithRetry retries HTTP 429 and 5xx with backoff and attaches AbortSignal', async () => {

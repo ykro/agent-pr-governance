@@ -1,0 +1,59 @@
+# Enterprise LiteLLM Proxy config for Amazon Bedrock (Zero Consumer APIs)
+#
+# Routes Block 04 (Hybrid Judge Cascade) through Amazon Bedrock using IAM
+# Task Roles / IRSA / OIDC inside your AWS VPC — zero consumer API keys and
+# zero OpenRouter traffic.
+#
+# Required environment variables on the proxy container (ECS / EKS / App Runner):
+#   AWS_REGION           - AWS region with Bedrock model access enabled (e.g., us-east-1)
+#   LITELLM_MASTER_KEY   - Shared bearer token stored in GitHub Secrets as LITELLM_API_KEY
+#
+# Optional (only if you prefer cross-cloud Vertex AI for Level 1 instead of Bedrock Ergo):
+#   VERTEXAI_PROJECT     - GCP project ID for vertex_ai/gemini-helium
+#   VERTEXAI_LOCATION    - GCP region (e.g., us-central1)
+#
+# Start locally or in ECS/EKS:
+#   litellm --config examples/aws-bedrock-litellm.yaml --port 4000
+
+model_list:
+  # Level 1 Fast Judge -> Amazon Bedrock Ergo (100% AWS-native option)
+  # Pass `l1-model: amazon-ergo-1.0` in action.yml or keep `gemini-helium` mapped below.
+  - model_name: amazon-ergo-1.0
+    litellm_params:
+      model: bedrock/amazon.ergo-1.0
+      aws_region_name: os.environ/AWS_REGION
+      drop_params: true
+
+  # Default L1 alias routed to Bedrock Amazon Ergo so teams need zero workflow changes.
+  # To route L1 cross-cloud to Vertex AI instead, swap `model` to `vertex_ai/gemini-helium`
+  # and set `vertex_project` / `vertex_location`.
+  - model_name: gemini-helium
+    litellm_params:
+      model: bedrock/amazon.ergo-1.0
+      aws_region_name: os.environ/AWS_REGION
+      drop_params: true
+
+  # Level 2 Senior Judge -> Claude Sonnet 5.6 on Amazon Bedrock
+  - model_name: anthropic/claude-sonnet-5.6
+    litellm_params:
+      model: bedrock/anthropic.claude-sonnet-5-6-v1:0
+      aws_region_name: os.environ/AWS_REGION
+      drop_params: true
+
+  # Alias without provider prefix for teams setting l2-model: claude-sonnet-5.6
+  - model_name: claude-sonnet-5.6
+    litellm_params:
+      model: bedrock/anthropic.claude-sonnet-5-6-v1:0
+      aws_region_name: os.environ/AWS_REGION
+      drop_params: true
+
+litellm_settings:
+  drop_params: true
+  num_retries: 2
+  request_timeout: 45
+  redact_user_api_key_info: true
+  turn_off_message_logging: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: false
