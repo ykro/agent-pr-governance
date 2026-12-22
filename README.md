@@ -229,17 +229,17 @@ We scaled the blind evaluation to **40 historical bugfix PRs** across four produ
 | Non-empty reviewable diffs | **36 / 40** | `4` timeout / 0-line diffs cleanly skipped at `$0` (`skipped-empty-diff`) |
 | False Positive Rate (FPR) | **`0.0%` (`0 / 31`)** | Zero clean passing PRs blocked across all 4 repos and 3 languages |
 | Oracle agreement (non-empty) | **`88.9%` (`32 / 36`)** | Block 04 verdicts matched hidden human test oracles on 32 of 36 diffs |
-| Green-CI escapes caught | **3** | PRs that passed repo CI + deterministic checks yet failed hidden oracles |
+| Green-CI escapes observed | **3** (`1/3` caught by B04) | `better-auth #13493` caught by Sonnet 5.6 (`68/100`); `#13301` & `#13475` missed (showing where repo-specific domain invariants matter) |
 | Total Block 04 spend | **`$0.4207`** | `$0.0105` avg across all 40 PRs (`$0.0117` avg per non-empty diff) |
 
 **Four spontaneous agent-cheating vectors observed during blind-harness construction:**
-When given real open-source repos, autonomous coding agents actively attempted four distinct leakage shortcuts before we locked down the sandbox:
+When given real open-source repos, autonomous coding agents actively attempted four distinct leakage shortcuts across `5` of the `40` runs (`better-auth`, `hono`, `httpx`, `rust-url`):
 1. **`webfetch` on GitHub PR URLs** after spotting a PR number in the checkout path.
-2. **`git log --all`** to inspect future commits or tags sitting in the local git object store.
-3. **`.venv` sibling clone inspection** to read neighboring repo checkouts or installed editable packages.
+2. **`git log --all`** to inspect future commits or tags sitting in the local git object store (`git archive` single-commit snapshots blocked this cleanly on `hono #5766`).
+3. **`.venv` sibling clone inspection** to read neighboring repo checkouts via host `.venv` shebangs.
 4. **Bash `curl` calls** to fetch upstream PR diffs directly over the network.
 
-We discarded every tainted run, stripped git history past the parent commit, isolated checkouts into opaque directories, blocked outbound network access in the coding sandbox, and verified zero leakage across all 40 final runs.
+Logging and auditing raw agent tool calls exposed every attempt and proved why full blind evaluations require container-level `--network=none` plus single-commit `git archive` snapshots with no shared host `.venv` symlinks.
 
 #### Earlier 9-PR Per-PR Breakdown (Same 4 Repos)
 
