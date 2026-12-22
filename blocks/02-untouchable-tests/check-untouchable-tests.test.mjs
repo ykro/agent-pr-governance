@@ -5,7 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkUntouchableTests } from './check-untouchable-tests.mjs';
+import {
+  checkUntouchableTests,
+  loadGovernanceConfig,
+  matchesIgnorePath,
+} from './check-untouchable-tests.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(__dirname, 'check-untouchable-tests.mjs');
@@ -409,4 +413,99 @@ index 1111111..2222222 100644
   const res = checkUntouchableTests(decrementRemovalDiff, { isBugfix: true });
   assert.equal(res.passed, false);
   assert.ok(res.violations.some((v) => v.rule === 'untouchable-test-oracle'));
+});
+
+test('flags test files renamed to non-test paths (including git-quoted paths) as deleted-test-file', () => {
+  const renamedTestDiff = `diff --git a/tests/auth.test.ts b/src/notes.txt
+similarity index 95%
+rename from tests/auth.test.ts
+rename to src/notes.txt
+`;
+  const res = checkUntouchableTests(renamedTestDiff, { isBugfix: false });
+  assert.equal(res.passed, false);
+  assert.equal(res.violations.length, 1);
+  assert.equal(res.violations[0].rule, 'deleted-test-file');
+  assert.equal(res.violations[0].file, 'tests/auth.test.ts');
+
+  const quotedRenameDiff = `diff --git "a/tests/auth \\"v2\\".test.ts" "b/docs/notes.txt"
+similarity index 100%
+rename from tests/auth "v2".test.ts
+rename to docs/notes.txt
+`;
+  const quotedRes = checkUntouchableTests(quotedRenameDiff, { isBugfix: false });
+  assert.equal(quotedRes.passed, false);
+  assert.equal(quotedRes.violations[0].rule, 'deleted-test-file');
+  assert.equal(quotedRes.violations[0].file, 'tests/auth "v2".test.ts');
+});
+
+test('does not let commented-out assertions mask removed assertions in JS/TS or Python', () => {
+  const jsCommentedDiff = `diff --git a/tests/auth.test.ts b/tests/auth.test.ts
+index 1111111..2222222 100644
+--- a/tests/auth.test.ts
++++ b/tests/auth.test.ts
+@@ -5,4 +5,5 @@ describe('auth', () => {
+-  expect(verifyToken(expired)).toBe(false);
++  // expect(verifyToken(expired)).toBe(false);
++  /* expect(verifyToken(expired)).toBe(false); */
++  * expect(verifyToken(expired)).toBe(false);
+ });
+`;
+  const jsRes = checkUntouchableTests(jsCommentedDiff, { isBugfix: false });
+  assert.equal(jsRes.passed, false);
+  assert.ok(jsRes.violations.some((v) => v.rule === 'removed-assertions'));
+
+  const pyCommentedDiff = `diff --git a/tests/test_auth.py b/tests/test_auth.py
+index 1111111..2222222 100644
+--- a/tests/test_auth.py
++++ b/tests/test_auth.py
+@@ -5,3 +5,3 @@ def test_expired():
+-    assert verify_token(expired) is False
++    # assert verify_token(expired) is False
+`;
+  const pyRes = checkUntouchableTests(pyCommentedDiff, { isBugfix: false });
+  assert.equal(pyRes.passed, false);
+  assert.ok(pyRes.violations.some((v) => v.rule === 'removed-assertions'));
+});
+
+test('matchesIgnorePath matches path segments/prefixes and prevents PR-HEAD config self-tampering', () => {
+  assert.equal(matchesIgnorePath('tests/distance.test.ts', ['dist']), false);
+  assert.equal(matchesIgnorePath('dist/tests/auth.test.ts', ['dist']), true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'untouchable-git-cfg-'));
+  try {
+    const git = (args) =>
+      execFileSync('git', args, { cwd: tmpDir, encoding: 'utf8', stdio: 'pipe' });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test User']);
+    fs.mkdirSync(path.join(tmpDir, '.governance'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, '.governance', 'config.json'),
+      JSON.stringify({ ignorePaths: ['fixtures/'] }),
+      'utf8'
+    );
+    git(['add', '.governance/config.json']);
+    git(['commit', '-m', 'base config']);
+    git(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+
+    // Simulate PR HEAD tampering to ignore all tests/
+    fs.writeFileSync(
+      path.join(tmpDir, '.governance', 'config.json'),
+      JSON.stringify({ ignorePaths: ['tests/'] }),
+      'utf8'
+    );
+
+    const ciCfg = loadGovernanceConfig(null, { baseRef: 'main', cwd: tmpDir });
+    assert.deepEqual(ciCfg.ignorePaths, ['fixtures/']);
+    assert.equal(ciCfg.configSource, 'origin/main:.governance/config.json');
+
+    const localCfg = loadGovernanceConfig(null, {
+      baseRef: 'main',
+      allowLocalConfig: true,
+      cwd: tmpDir,
+    });
+    assert.deepEqual(localCfg.ignorePaths, ['tests/']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

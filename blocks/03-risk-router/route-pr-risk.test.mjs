@@ -208,3 +208,75 @@ index 1111111..2222222 100644
   const res = classifyPrRisk({ patch: diff, title: 'Adjust counter' });
   assert.equal(res.diffLines, 2);
 });
+
+test('checks both oldPath and newPath on renames and evaluates tier2Critical before skipping noisy dist/ paths', () => {
+  const renamedAuthDiff = `diff --git a/src/auth/jwt.ts b/src/utils/helper.ts
+similarity index 90%
+rename from src/auth/jwt.ts
+rename to src/utils/helper.ts
+`;
+  const renameRes = classifyPrRisk({ patch: renamedAuthDiff, title: 'Refactor helper' });
+  assert.equal(renameRes.riskTier, 'tier2_critical');
+  assert.ok(renameRes.files.includes('src/auth/jwt.ts'));
+
+  const quotedRenameDiff = `diff --git "a/src/auth/jwt \\"v1\\".ts" "b/src/utils/helper.ts"
+similarity index 90%
+rename from src/auth/jwt "v1".ts
+rename to src/utils/helper.ts
+`;
+  const quotedRes = classifyPrRisk({ patch: quotedRenameDiff, title: 'Refactor helper' });
+  assert.equal(quotedRes.riskTier, 'tier2_critical');
+
+  const authDistBundleDiff = `diff --git a/src/auth/dist/bundle.js b/src/auth/dist/bundle.js
+index 1111111..2222222 100644
+--- a/src/auth/dist/bundle.js
++++ b/src/auth/dist/bundle.js
+@@ -1,2 +1,3 @@
++console.log('patched auth bundle');
+`;
+  const distRes = classifyPrRisk({ patch: authDistBundleDiff, title: 'Rebuild bundle' });
+  assert.equal(distRes.riskTier, 'tier2_critical');
+  assert.ok(distRes.files.includes('src/auth/dist/bundle.js'));
+});
+
+test('loads .governance/risk-rules.json from origin/<GITHUB_BASE_REF> to prevent PR-HEAD self-tampering', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risk-router-git-cfg-'));
+  try {
+    const git = (args) =>
+      execFileSync('git', args, { cwd: tmpDir, encoding: 'utf8', stdio: 'pipe' });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test User']);
+    fs.mkdirSync(path.join(tmpDir, '.governance'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, '.governance', 'risk-rules.json'),
+      JSON.stringify({ tier2Critical: ['src/ui/**'], maxStandardDiffLines: 50 }),
+      'utf8'
+    );
+    git(['add', '.governance/risk-rules.json']);
+    git(['commit', '-m', 'base risk rules']);
+    git(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+
+    // Simulate PR HEAD emptying tier2Critical
+    fs.writeFileSync(
+      path.join(tmpDir, '.governance', 'risk-rules.json'),
+      JSON.stringify({ tier2Critical: [], maxStandardDiffLines: 99999 }),
+      'utf8'
+    );
+
+    const ciRules = loadRiskRules('.governance/risk-rules.json', { baseRef: 'main', cwd: tmpDir });
+    assert.deepEqual(ciRules.tier2Critical, ['src/ui/**']);
+    assert.equal(ciRules.maxStandardDiffLines, 50);
+    assert.equal(ciRules.configSource, 'origin/main:.governance/risk-rules.json');
+
+    const localRules = loadRiskRules('.governance/risk-rules.json', {
+      baseRef: 'main',
+      allowLocalConfig: true,
+      cwd: tmpDir,
+    });
+    assert.deepEqual(localRules.tier2Critical, []);
+    assert.equal(localRules.maxStandardDiffLines, 99999);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

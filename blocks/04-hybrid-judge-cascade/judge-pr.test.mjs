@@ -9,13 +9,17 @@ import {
   buildGeminiRequestBody,
   callGeminiDirect,
   callOpenRouter,
+  defaultInvokeModel,
   evaluatePr,
+  fetchWithRetry,
   filterJudgeDiff,
   isCoreBackendFile,
   isHighRiskDiff,
   isTrivialDiff,
   isUiFile,
+  normalizeVerdict,
   parseDiffSummary,
+  sanitizeErrorBody,
 } from './judge-pr.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -152,7 +156,7 @@ test('flags Cross-Family Guard warning when coder and judge share a model family
   assert.equal(result.pass, false);
 });
 
-test('escalates to Senior Judge and warns in prompt when filtered diff exceeds 12 KB', async () => {
+test('routes truncated diffs (>12 KB) directly to L2 and prioritizes security-sensitive files before slicing', async () => {
   const longLine = `+  const payload = "${'x'.repeat(13_000)}";`;
   const largeDiff = `diff --git a/src/modules/orders/service.ts b/src/modules/orders/service.ts
 index 1111111..2222222 100644
@@ -162,6 +166,12 @@ index 1111111..2222222 100644
  export function getPayload() {
 ${longLine}
  }
+diff --git a/src/auth/verify.ts b/src/auth/verify.ts
+index 1111111..3333333 100644
+--- a/src/auth/verify.ts
++++ b/src/auth/verify.ts
+@@ -1,2 +1,3 @@
++export function verifySession(tok: string) { return tok.length > 0; }
 `;
   const capturedPrompts = [];
   const fakeInvoke = async (stage, model, userPrompt) => {
@@ -189,11 +199,16 @@ ${longLine}
 
   assert.equal(result.diffTruncated, true);
   assert.equal(result.escalated, true);
-  assert.equal(result.stage, 'l2-escalated');
+  assert.equal(result.stage, 'l2-direct');
+  assert.equal(result.cost.l1Usd, 0);
   assert.ok(result.escalationReasons.some((r) => r.includes('diff truncated')));
-  assert.equal(capturedPrompts.length, 2);
+  assert.equal(capturedPrompts.length, 1);
+  assert.equal(capturedPrompts[0].stage, 'l2');
   assert.match(capturedPrompts[0].userPrompt, /WARNING: diff truncated from \d+ to 12000 chars/);
-  assert.match(capturedPrompts[1].userPrompt, /WARNING: diff truncated from \d+ to 12000 chars/);
+  assert.ok(
+    capturedPrompts[0].userPrompt.includes('src/auth/verify.ts'),
+    'Security-sensitive file must be prioritized before slicing'
+  );
 });
 
 test('fails closed when API key is missing in live mode', async () => {
@@ -570,6 +585,243 @@ test('CLI accepts --tier alias and --spec-file in --mock mode', () => {
     const parsed = JSON.parse(out);
     assert.equal(parsed.pass, true);
     assert.equal(parsed.stage, 'l2-direct');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('redacts .env/key files and inline secrets and fails closed without calling any LLM', async () => {
+  const envAndSecretDiff = `diff --git a/.env.production b/.env.production
+new file mode 100644
+--- /dev/null
++++ b/.env.production
+@@ -0,0 +1,2 @@
++DATABASE_URL=postgres://user:supersecret@db.internal/prod
++API_TOKEN=secret_value
+diff --git a/certs/server.pem b/certs/server.pem
+new file mode 100644
+--- /dev/null
++++ b/certs/server.pem
+@@ -0,0 +1,2 @@
++-----BEGIN PRIVATE KEY-----
++MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj
+diff --git a/src/client.ts b/src/client.ts
+index 1111111..2222222 100644
+--- a/src/client.ts
++++ b/src/client.ts
+@@ -1,2 +1,5 @@
++const openai = "sk-proj-secret1234567890abcdef";
++const gh = "github_pat_11ABCDEFGH1234567890_xyz12345";
++const aws = "AKIAIOSFODNN7EXAMPLE";
++const gcp = "AIzaSyD-1234567890abcdefghijklmno";
+`;
+
+  const filtered = filterJudgeDiff(envAndSecretDiff);
+  assert.ok(filtered.includes('[REDACTED: secret or key file omitted]'));
+  assert.ok(!filtered.includes('supersecret'));
+  assert.ok(!filtered.includes('sk-proj-secret1234567890abcdef'));
+  assert.ok(!filtered.includes('github_pat_11ABCDEFGH1234567890'));
+  assert.ok(!filtered.includes('AKIAIOSFODNN7EXAMPLE'));
+  assert.ok(!filtered.includes('AIzaSyD-1234567890abcdefghijklmno'));
+
+  let llmCalls = 0;
+  const result = await evaluatePr({
+    patch: envAndSecretDiff,
+    riskTier: 'tier2_critical',
+    invokeModel: async () => {
+      llmCalls += 1;
+      throw new Error('LLM should never be called when secrets are present');
+    },
+  });
+  assert.equal(llmCalls, 0);
+  assert.equal(result.pass, false);
+  assert.equal(result.score, 0);
+  assert.equal(result.stage, 'blocked-secret');
+  assert.equal(result.checks[0].name, 'secret-redaction');
+
+  // Verify upstream HTTP error sanitization
+  const sanitized = sanitizeErrorBody(
+    'Unauthorized: Bearer sk-or-v1-1234567890abcdef1234567890 at ?key=AIzaSyD-1234567890abcdefghijklmno'
+  );
+  assert.ok(!sanitized.includes('sk-or-v1-1234567890'));
+  assert.ok(!sanitized.includes('AIzaSyD-1234567890'));
+});
+
+test('enforces strict boolean pass parsing, bounded spec (4000 chars), and empty-filtered diff skip', async () => {
+  assert.equal(normalizeVerdict({ pass: 'false', score: 95, summary: 'nope' }).pass, false);
+  assert.equal(normalizeVerdict({ pass: 1, score: 95 }).pass, false);
+  assert.equal(normalizeVerdict({ pass: true, score: 95 }).pass, true);
+
+  let capturedPrompt = '';
+  await evaluatePr({
+    patch: CLEAN_BACKEND_DIFF,
+    spec: 'S'.repeat(6_000),
+    riskTier: 'tier1_standard',
+    invokeModel: async (_stage, model, userPrompt) => {
+      capturedPrompt = userPrompt;
+      return {
+        model,
+        content: JSON.stringify({ pass: true, score: 92, summary: 'ok', checks: [] }),
+        inputTokens: 100,
+        outputTokens: 50,
+        costUsd: 0.0001,
+      };
+    },
+  });
+  const specSection = capturedPrompt.split('## Filtered Git Diff')[0];
+  assert.ok(specSection.length < 4_100, 'Spec must be capped at 4,000 chars');
+
+  const lockfileOnlyDiff = `diff --git a/package-lock.json b/package-lock.json
+index 1111111..2222222 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,2 +1,3 @@
+ {
++  "lockfileVersion": 3
+ }
+`;
+  let emptyCalls = 0;
+  const emptyRes = await evaluatePr({
+    patch: lockfileOnlyDiff,
+    riskTier: 'tier2_critical',
+    invokeModel: async () => {
+      emptyCalls += 1;
+      throw new Error('Should skip empty filtered diff');
+    },
+  });
+  assert.equal(emptyCalls, 0);
+  assert.equal(emptyRes.pass, true);
+  assert.equal(emptyRes.stage, 'skipped-empty-filtered');
+  assert.equal(emptyRes.cost.totalUsd, 0);
+});
+
+test('fetchWithRetry retries HTTP 429 and 5xx with backoff and attaches AbortSignal', async () => {
+  const prevFetch = globalThis.fetch;
+  let attempts = 0;
+  const signals = [];
+
+  globalThis.fetch = async (_url, init) => {
+    attempts += 1;
+    signals.push(init?.signal);
+    if (attempts === 1) return { ok: false, status: 429, text: async () => 'rate limited' };
+    if (attempts === 2) return { ok: false, status: 503, text: async () => 'unavailable' };
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  try {
+    const res = await fetchWithRetry('https://example.test/api', { method: 'POST' }, [1, 2]);
+    assert.equal(res.status, 200);
+    assert.equal(attempts, 3);
+    assert.equal(signals.every((s) => s instanceof AbortSignal), true);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test('defaultInvokeModel routes gemini*, claude*/anthropic/*, and gpt*/o1*/o3* to matching providers', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevEnv = {
+    LITELLM_BASE_URL: process.env.LITELLM_BASE_URL,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  };
+  delete process.env.LITELLM_BASE_URL;
+  process.env.GEMINI_API_KEY = 'gem-key';
+  process.env.OPENAI_API_KEY = 'oa-key';
+  process.env.ANTHROPIC_API_KEY = 'ant-key';
+  delete process.env.OPENROUTER_API_KEY;
+
+  const calledUrls = [];
+  globalThis.fetch = async (url) => {
+    calledUrls.push(String(url));
+    if (String(url).includes('generativelanguage.googleapis.com')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: '{"pass":true,"score":90,"summary":"ok","checks":[]}' }] } }],
+        }),
+      };
+    }
+    if (String(url).includes('api.anthropic.com')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          content: [{ type: 'text', text: '{"pass":true,"score":90,"summary":"ok","checks":[]}' }],
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{ message: { content: '{"pass":true,"score":90,"summary":"ok","checks":[]}' } }],
+      }),
+    };
+  };
+
+  try {
+    await defaultInvokeModel('l1', 'gemini-helium', 'diff', { enabled: false });
+    await defaultInvokeModel('l1', 'gpt-4o', 'diff', { enabled: false });
+    await defaultInvokeModel('l1', 'o3-mini', 'diff', { enabled: false });
+    await defaultInvokeModel('l2', 'claude-sonnet-5-6', 'diff', { enabled: false });
+
+    assert.match(calledUrls[0], /generativelanguage\.googleapis\.com/);
+    assert.match(calledUrls[1], /api\.openai\.com\/v1\/chat\/completions/);
+    assert.match(calledUrls[2], /api\.openai\.com\/v1\/chat\/completions/);
+    assert.match(calledUrls[3], /api\.anthropic\.com\/v1\/messages/);
+  } finally {
+    globalThis.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v !== undefined) process.env[k] = v;
+      else delete process.env[k];
+    }
+  }
+});
+
+test('supports --warn-only and audited governance:override break-glass in CLI and tracks renamed paths in parseDiffSummary', () => {
+  const renamedAuthDiff = `diff --git "a/src/auth/jwt \\"v1\\".ts" "b/src/utils/helper.ts"
+index 1111111..2222222 100644
+--- "a/src/auth/jwt \\"v1\\".ts"
++++ "b/src/utils/helper.ts"
+@@ -1,2 +1,2 @@
+-export const a = 1;
++export const a = 2;
+`;
+  const summary = parseDiffSummary(renamedAuthDiff);
+  assert.ok(summary.files.includes('src/auth/jwt "v1".ts'));
+  assert.ok(summary.files.includes('src/utils/helper.ts'));
+  assert.equal(isHighRiskDiff(summary).highRisk, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-judge-override-'));
+  const sneakyPath = path.join(tmpDir, 'sneaky.diff');
+  fs.writeFileSync(sneakyPath, SNEAKY_BACKEND_DIFF, 'utf8');
+
+  try {
+    const warnOut = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', sneakyPath, '--mock', '--warn-only', '--json'],
+      { encoding: 'utf8' }
+    );
+    const warnParsed = JSON.parse(warnOut);
+    assert.equal(warnParsed.pass, false);
+    assert.equal(warnParsed.warnOnly, true);
+
+    const overrideOut = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', sneakyPath, '--mock', '--json'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, PR_LABELS: 'p0-outage, governance:override' },
+      }
+    );
+    const overrideParsed = JSON.parse(overrideOut);
+    assert.equal(overrideParsed.pass, false);
+    assert.equal(overrideParsed.overridden, true);
+    assert.equal(overrideParsed.overrideLabel, 'governance:override');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

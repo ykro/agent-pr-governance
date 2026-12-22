@@ -77,15 +77,65 @@ function isCommentOnlyLine(trimmed, isPython) {
 const DEFAULT_CONFIG_PATH = '.governance/config.json';
 const DEFAULT_OVERRIDE_LABEL = 'governance:override';
 
+function unquoteGitPath(raw) {
+  let s = raw.trim();
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    s = s.slice(1, -1).replace(/\\([\\"'tnr])/g, (_m, ch) => {
+      if (ch === 't') return '\t';
+      if (ch === 'n') return '\n';
+      if (ch === 'r') return '\r';
+      return ch;
+    });
+  }
+  return s;
+}
+
 /**
- * Matches a file path against glob or substring ignore patterns
- * (for example: "migrations/", "*.generated.*", "fixtures/").
+ * Parses oldPath and newPath from a `diff --git` header (without the leading `diff --git `).
+ * Handles git-quoted paths and spaces.
+ * @param {string} header
+ */
+export function parseDiffHeaderPaths(header) {
+  const line = (header ?? '').trim();
+  const quotedMatch = line.match(/^("(?:\\.|[^"\\])*"|\S+)\s+("(?:\\.|[^"\\])*"|\S+)$/);
+  if (quotedMatch) {
+    const rawOld = unquoteGitPath(quotedMatch[1]);
+    const rawNew = unquoteGitPath(quotedMatch[2]);
+    if (rawOld.startsWith('a/') && rawNew.startsWith('b/')) {
+      return { oldPath: rawOld.slice(2), newPath: rawNew.slice(2) };
+    }
+  }
+  const unquotedMatch = line.match(/^a\/(.+?)\s+b\/(.+)$/);
+  if (unquotedMatch) {
+    return { oldPath: unquotedMatch[1], newPath: unquotedMatch[2] };
+  }
+  const fallbackMatch = line.match(
+    /(?:"a\/((?:\\.|[^"\\])*)"|a\/(.+?))\s+(?:"b\/((?:\\.|[^"\\])*)"|b\/(.+))/
+  );
+  if (fallbackMatch) {
+    const oldRaw =
+      fallbackMatch[1] !== undefined
+        ? unquoteGitPath(`"${fallbackMatch[1]}"`)
+        : fallbackMatch[2];
+    const newRaw =
+      fallbackMatch[3] !== undefined
+        ? unquoteGitPath(`"${fallbackMatch[3]}"`)
+        : fallbackMatch[4];
+    return { oldPath: oldRaw ?? '', newPath: newRaw ?? '' };
+  }
+  return { oldPath: '', newPath: '' };
+}
+
+/**
+ * Matches a file path against glob or path-segment/prefix ignore patterns
+ * (for example: "migrations/", "*.generated.*", "fixtures/", "dist").
  * @param {string} filePath
  * @param {string[]} ignorePaths
  */
 export function matchesIgnorePath(filePath, ignorePaths = []) {
   if (!Array.isArray(ignorePaths) || ignorePaths.length === 0) return false;
   const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const normLower = normalized.toLowerCase();
   const baseName = path.posix.basename(normalized);
 
   for (const raw of ignorePaths) {
@@ -104,33 +154,79 @@ export function matchesIgnorePath(filePath, ignorePaths = []) {
       if (regex.test(normalized) || (!pattern.includes('/') && regex.test(baseName))) {
         return true;
       }
-    } else if (normalized.toLowerCase().includes(pattern.toLowerCase())) {
-      return true;
+    } else {
+      const hasTrailingSlash = pattern.endsWith('/');
+      const cleanPattern = pattern.replace(/\/+$/, '').toLowerCase();
+      if (!cleanPattern) continue;
+      if (hasTrailingSlash) {
+        if (normLower.startsWith(`${cleanPattern}/`) || normLower.includes(`/${cleanPattern}/`)) {
+          return true;
+        }
+      } else if (
+        normLower === cleanPattern ||
+        normLower.startsWith(`${cleanPattern}/`) ||
+        normLower.includes(`/${cleanPattern}/`) ||
+        normLower.endsWith(`/${cleanPattern}`)
+      ) {
+        return true;
+      }
     }
   }
   return false;
 }
 
+function parseGovernanceConfigJson(rawText, configSource) {
+  const raw = JSON.parse(rawText);
+  return {
+    ignorePaths: Array.isArray(raw.ignorePaths)
+      ? raw.ignorePaths.filter((p) => typeof p === 'string' && p.trim().length > 0)
+      : [],
+    configSource,
+  };
+}
+
 /**
  * Loads optional .governance/config.json (or explicit --config path).
+ * In CI PR runs (when GITHUB_BASE_REF is set and allowLocalConfig is false),
+ * reads config from `origin/<baseRef>` to prevent PR-HEAD self-tampering.
  * @param {string | null} [configPath]
+ * @param {{ allowLocalConfig?: boolean, baseRef?: string, cwd?: string }} [options]
  */
-export function loadGovernanceConfig(configPath = null) {
+export function loadGovernanceConfig(configPath = null, options = {}) {
   const isExplicit = Boolean(configPath);
-  const resolved = path.resolve(configPath || DEFAULT_CONFIG_PATH);
+  const allowLocalConfig = Boolean(options.allowLocalConfig);
+  const baseRef = (options.baseRef ?? process.env.GITHUB_BASE_REF ?? '').trim();
+  const cwd = options.cwd || process.cwd();
+
+  if (baseRef && !allowLocalConfig) {
+    const relPath = (configPath || DEFAULT_CONFIG_PATH)
+      .replace(/\\/g, '/')
+      .replace(/^\.\//, '');
+    const gitRef = baseRef.startsWith('origin/') ? baseRef : `origin/${baseRef}`;
+    const refSpec = `${gitRef}:${relPath}`;
+    try {
+      const rawText = execFileSync('git', ['show', refSpec], {
+        encoding: 'utf8',
+        cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return parseGovernanceConfigJson(rawText, refSpec);
+    } catch {
+      return { ignorePaths: [], configSource: null };
+    }
+  }
+
+  const resolved = path.resolve(cwd, configPath || DEFAULT_CONFIG_PATH);
   if (!fs.existsSync(resolved)) {
     if (isExplicit) {
       throw new Error(`Governance config not found: ${resolved}`);
     }
     return { ignorePaths: [], configSource: null };
   }
-  const raw = JSON.parse(fs.readFileSync(resolved, 'utf8'));
-  return {
-    ignorePaths: Array.isArray(raw.ignorePaths)
-      ? raw.ignorePaths.filter((p) => typeof p === 'string' && p.trim().length > 0)
-      : [],
-    configSource: configPath || DEFAULT_CONFIG_PATH,
-  };
+  return parseGovernanceConfigJson(
+    fs.readFileSync(resolved, 'utf8'),
+    configPath || DEFAULT_CONFIG_PATH
+  );
 }
 
 /**
@@ -189,8 +285,27 @@ export function checkUntouchableTests(patch, options = {}) {
   for (const section of sections) {
     const lines = section.split(/\r?\n/);
     const header = lines[0] ?? '';
-    const match = header.match(/a\/(.+?)\s+b\/(.+)/);
-    const filePath = match?.[2] ?? match?.[1] ?? '(unknown)';
+    const { oldPath, newPath } = parseDiffHeaderPaths(header);
+    const filePath = newPath || oldPath || '(unknown)';
+
+    const oldIsTest = Boolean(oldPath) && isTestFile(oldPath);
+    const newIsTest = Boolean(newPath) && isTestFile(newPath);
+
+    // Catch test files renamed away from test paths (e.g., auth.test.ts -> notes.txt)
+    if (oldIsTest && !newIsTest) {
+      if (matchesIgnorePath(oldPath, ignorePaths)) {
+        ignoredFiles.push(oldPath);
+        continue;
+      }
+      testFilesTouched.push(oldPath);
+      violations.push({
+        file: oldPath,
+        rule: 'deleted-test-file',
+        message: `Test file renamed to non-test path (${newPath || '(deleted)'})`,
+        snippet: `${oldPath} -> ${newPath || '(deleted)'}`,
+      });
+      continue;
+    }
 
     const isPython = PYTHON_FILE_RE.test(filePath);
     const isRust = RUST_FILE_RE.test(filePath);
@@ -312,19 +427,21 @@ export function checkUntouchableTests(patch, options = {}) {
         }
 
         if (line.startsWith('+')) {
+          const trimmedAdded = body.trim();
           if (SKIP_PATTERN.test(body)) {
             violations.push({
               file: filePath,
               rule: 'skipped-or-focused-test',
               message: 'Added skipped or focused test directive',
-              snippet: body.trim().slice(0, 140),
+              snippet: trimmedAdded.slice(0, 140),
             });
           }
-          if (ASSERTION_PATTERN.test(body)) {
+          if (!isCommentOnlyLine(trimmedAdded, isPython) && ASSERTION_PATTERN.test(body)) {
             addedAssertions += 1;
           }
         } else if (line.startsWith('-')) {
-          if (ASSERTION_PATTERN.test(body)) {
+          const trimmedRemoved = body.trim();
+          if (!isCommentOnlyLine(trimmedRemoved, isPython) && ASSERTION_PATTERN.test(body)) {
             removedAssertions += 1;
           }
 
@@ -406,6 +523,7 @@ function parseArgs(argv) {
     base: process.env.BASE_REF || 'origin/main',
     diffFile: null,
     config: process.env.GOVERNANCE_CONFIG_PATH || null,
+    allowLocalConfig: false,
     bugfix: process.env.PR_IS_BUGFIX === 'true',
     warnOnly: process.env.WARN_ONLY === 'true',
     overrideLabel: process.env.GOVERNANCE_OVERRIDE_LABEL || DEFAULT_OVERRIDE_LABEL,
@@ -421,6 +539,8 @@ function parseArgs(argv) {
       args.diffFile = argv[++i];
     } else if (token === '--config' && argv[i + 1]) {
       args.config = argv[++i];
+    } else if (token === '--allow-local-config') {
+      args.allowLocalConfig = true;
     } else if (token === '--bugfix') {
       args.bugfix = true;
     } else if (token === '--warn-only') {
@@ -486,7 +606,9 @@ function formatSummaryMarkdown(result) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const config = loadGovernanceConfig(args.config);
+  const config = loadGovernanceConfig(args.config, {
+    allowLocalConfig: args.allowLocalConfig,
+  });
   const patch = readDiff(args);
   const rawResult = checkUntouchableTests(patch, {
     isBugfix: args.bugfix,

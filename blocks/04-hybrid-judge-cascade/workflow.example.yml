@@ -2,7 +2,11 @@ name: Governance · Hybrid Judge Cascade
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -35,10 +39,12 @@ jobs:
 
       - name: Run Hybrid Judge Cascade
         id: judge
+        if: github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
         env:
           BASE_REF: ${{ github.base_ref }}
           RISK_TIER: ${{ steps.risk.outputs.risk_tier }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -54,33 +60,62 @@ jobs:
           exit "$EXIT_CODE"
 
       - name: Post or Update Sticky PR Comment
-        if: always() && hashFiles('judge-result.json') != ''
+        if: always() && github.event.pull_request.head.repo.full_name == github.repository && hashFiles('judge-result.json') != ''
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('node:fs');
             const marker = '<!-- agent-pr-governance:hybrid-judge -->';
-            const result = JSON.parse(fs.readFileSync('judge-result.json', 'utf8'));
-            const status = result.pass ? 'PASS' : 'FAIL';
+            const raw = fs.existsSync('judge-result.json')
+              ? fs.readFileSync('judge-result.json', 'utf8').trim()
+              : '';
+            if (!raw) {
+              core.warning('judge-result.json is empty; skipping sticky PR comment.');
+              return;
+            }
+            let result;
+            try {
+              result = JSON.parse(raw);
+            } catch (err) {
+              core.warning(`Failed to parse judge-result.json: ${err.message}`);
+              return;
+            }
+            const sanitize = (text) =>
+              String(text ?? '')
+                .replace(/<[^>]*>/g, '')
+                .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+                .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+                .replace(/(^|[\s([{-])@([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)/g, '$1$2')
+                .trim();
+            const status = result.pass
+              ? 'PASS'
+              : result.overridden
+                ? 'OVERRIDDEN'
+                : result.warnOnly
+                  ? 'WARN-ONLY'
+                  : 'FAIL';
             const lines = [
               marker,
               `### Hybrid Judge Cascade: ${status} (${result.score}/100)`,
               '',
-              `- **Model path**: \`${result.judgeModel}\` (\`${result.stage}\`)`,
+              `- **Model path**: \`${sanitize(result.judgeModel)}\` (\`${sanitize(result.stage)}\`)`,
               `- **Cost**: \`$${result.cost.totalUsd.toFixed(6)}\` (L1: \`$${result.cost.l1Usd.toFixed(6)}\`, L2: \`$${result.cost.l2Usd.toFixed(6)}\`)`,
               `- **Cross-Family Guard**: \`${result.crossFamily.compliant ? 'COMPLIANT' : 'WARNING'}\``,
-              `- **Summary**: ${result.summary}`,
+              `- **Summary**: ${sanitize(result.summary)}`,
             ];
+            if (result.overridden) {
+              lines.push(`- **Audited override**: \`${sanitize(result.overrideLabel)}\``);
+            }
             if (result.diffTruncated) {
               lines.push('- **Truncation**: Diff exceeded 12,000 chars; Senior Judge escalation enforced.');
             }
             if (result.crossFamily.warning) {
-              lines.push(`- **Warning**: ${result.crossFamily.warning}`);
+              lines.push(`- **Warning**: ${sanitize(result.crossFamily.warning)}`);
             }
             if (Array.isArray(result.checks) && result.checks.length > 0) {
               lines.push('', '#### Findings (max 5)', '');
               for (const c of result.checks) {
-                lines.push(`- [${c.passed ? 'PASS' : 'FAIL'}] **${c.name}**: ${c.detail}`);
+                lines.push(`- [${c.passed ? 'PASS' : 'FAIL'}] **${sanitize(c.name)}**: ${sanitize(c.detail)}`);
               }
             }
             const body = lines.join('\n');
@@ -107,5 +142,5 @@ jobs:
             }
 
       - name: Enforce Judge Verdict
-        if: steps.judge.outputs.exit_code != '0'
+        if: github.event.pull_request.head.repo.full_name == github.repository && steps.judge.outputs.exit_code != '0'
         run: exit 1

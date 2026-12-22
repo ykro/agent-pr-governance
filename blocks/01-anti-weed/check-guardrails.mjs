@@ -73,15 +73,77 @@ const RUST_RAW_SQL_LINE_RE =
 const DEFAULT_CONFIG_PATH = '.governance/config.json';
 const DEFAULT_OVERRIDE_LABEL = 'governance:override';
 
+const SECRET_VALUE_RE =
+  /(?:sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|-----BEGIN [A-Z ]*PRIVATE KEY-----)/g;
+
 /**
- * Matches a file path against glob or substring ignore patterns
- * (for example: "migrations/", "*.generated.*", "fixtures/").
+ * Scrubs known secret token formats from logged snippets.
+ * @param {string} text
+ */
+export function redactSecrets(text) {
+  if (!text || typeof text !== 'string') return text ?? '';
+  return text.replace(SECRET_VALUE_RE, '[REDACTED_SECRET]');
+}
+
+function unquoteGitPath(raw) {
+  let s = raw.trim();
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    s = s.slice(1, -1).replace(/\\([\\"'tnr])/g, (_m, ch) => {
+      if (ch === 't') return '\t';
+      if (ch === 'n') return '\n';
+      if (ch === 'r') return '\r';
+      return ch;
+    });
+  }
+  return s;
+}
+
+/**
+ * Parses oldPath and newPath from a `diff --git` header (without the leading `diff --git `).
+ * Handles git-quoted paths and spaces.
+ * @param {string} header
+ */
+export function parseDiffHeaderPaths(header) {
+  const line = (header ?? '').trim();
+  const quotedMatch = line.match(/^("(?:\\.|[^"\\])*"|\S+)\s+("(?:\\.|[^"\\])*"|\S+)$/);
+  if (quotedMatch) {
+    const rawOld = unquoteGitPath(quotedMatch[1]);
+    const rawNew = unquoteGitPath(quotedMatch[2]);
+    if (rawOld.startsWith('a/') && rawNew.startsWith('b/')) {
+      return { oldPath: rawOld.slice(2), newPath: rawNew.slice(2) };
+    }
+  }
+  const unquotedMatch = line.match(/^a\/(.+?)\s+b\/(.+)$/);
+  if (unquotedMatch) {
+    return { oldPath: unquotedMatch[1], newPath: unquotedMatch[2] };
+  }
+  const fallbackMatch = line.match(
+    /(?:"a\/((?:\\.|[^"\\])*)"|a\/(.+?))\s+(?:"b\/((?:\\.|[^"\\])*)"|b\/(.+))/
+  );
+  if (fallbackMatch) {
+    const oldRaw =
+      fallbackMatch[1] !== undefined
+        ? unquoteGitPath(`"${fallbackMatch[1]}"`)
+        : fallbackMatch[2];
+    const newRaw =
+      fallbackMatch[3] !== undefined
+        ? unquoteGitPath(`"${fallbackMatch[3]}"`)
+        : fallbackMatch[4];
+    return { oldPath: oldRaw ?? '', newPath: newRaw ?? '' };
+  }
+  return { oldPath: '', newPath: '' };
+}
+
+/**
+ * Matches a file path against glob or path-segment/prefix ignore patterns
+ * (for example: "migrations/", "*.generated.*", "fixtures/", "dist").
  * @param {string} filePath
  * @param {string[]} ignorePaths
  */
 export function matchesIgnorePath(filePath, ignorePaths = []) {
   if (!Array.isArray(ignorePaths) || ignorePaths.length === 0) return false;
   const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const normLower = normalized.toLowerCase();
   const baseName = path.posix.basename(normalized);
 
   for (const raw of ignorePaths) {
@@ -100,27 +162,29 @@ export function matchesIgnorePath(filePath, ignorePaths = []) {
       if (regex.test(normalized) || (!pattern.includes('/') && regex.test(baseName))) {
         return true;
       }
-    } else if (normalized.toLowerCase().includes(pattern.toLowerCase())) {
-      return true;
+    } else {
+      const hasTrailingSlash = pattern.endsWith('/');
+      const cleanPattern = pattern.replace(/\/+$/, '').toLowerCase();
+      if (!cleanPattern) continue;
+      if (hasTrailingSlash) {
+        if (normLower.startsWith(`${cleanPattern}/`) || normLower.includes(`/${cleanPattern}/`)) {
+          return true;
+        }
+      } else if (
+        normLower === cleanPattern ||
+        normLower.startsWith(`${cleanPattern}/`) ||
+        normLower.includes(`/${cleanPattern}/`) ||
+        normLower.endsWith(`/${cleanPattern}`)
+      ) {
+        return true;
+      }
     }
   }
   return false;
 }
 
-/**
- * Loads optional .governance/config.json (or explicit --config path).
- * @param {string | null} [configPath]
- */
-export function loadGovernanceConfig(configPath = null) {
-  const isExplicit = Boolean(configPath);
-  const resolved = path.resolve(configPath || DEFAULT_CONFIG_PATH);
-  if (!fs.existsSync(resolved)) {
-    if (isExplicit) {
-      throw new Error(`Governance config not found: ${resolved}`);
-    }
-    return { ignorePaths: [], maxDiffLines: null, configSource: null };
-  }
-  const raw = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+function parseGovernanceConfigJson(rawText, configSource) {
+  const raw = JSON.parse(rawText);
   return {
     ignorePaths: Array.isArray(raw.ignorePaths)
       ? raw.ignorePaths.filter((p) => typeof p === 'string' && p.trim().length > 0)
@@ -129,8 +193,52 @@ export function loadGovernanceConfig(configPath = null) {
       typeof raw.maxDiffLines === 'number' && Number.isFinite(raw.maxDiffLines) && raw.maxDiffLines > 0
         ? raw.maxDiffLines
         : null,
-    configSource: configPath || DEFAULT_CONFIG_PATH,
+    configSource,
   };
+}
+
+/**
+ * Loads optional .governance/config.json (or explicit --config path).
+ * In CI PR runs (when GITHUB_BASE_REF is set and allowLocalConfig is false),
+ * reads config from `origin/<baseRef>` to prevent PR-HEAD self-tampering.
+ * @param {string | null} [configPath]
+ * @param {{ allowLocalConfig?: boolean, baseRef?: string, cwd?: string }} [options]
+ */
+export function loadGovernanceConfig(configPath = null, options = {}) {
+  const isExplicit = Boolean(configPath);
+  const allowLocalConfig = Boolean(options.allowLocalConfig);
+  const baseRef = (options.baseRef ?? process.env.GITHUB_BASE_REF ?? '').trim();
+  const cwd = options.cwd || process.cwd();
+
+  if (baseRef && !allowLocalConfig) {
+    const relPath = (configPath || DEFAULT_CONFIG_PATH)
+      .replace(/\\/g, '/')
+      .replace(/^\.\//, '');
+    const gitRef = baseRef.startsWith('origin/') ? baseRef : `origin/${baseRef}`;
+    const refSpec = `${gitRef}:${relPath}`;
+    try {
+      const rawText = execFileSync('git', ['show', refSpec], {
+        encoding: 'utf8',
+        cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return parseGovernanceConfigJson(rawText, refSpec);
+    } catch {
+      return { ignorePaths: [], maxDiffLines: null, configSource: null };
+    }
+  }
+
+  const resolved = path.resolve(cwd, configPath || DEFAULT_CONFIG_PATH);
+  if (!fs.existsSync(resolved)) {
+    if (isExplicit) {
+      throw new Error(`Governance config not found: ${resolved}`);
+    }
+    return { ignorePaths: [], maxDiffLines: null, configSource: null };
+  }
+  return parseGovernanceConfigJson(
+    fs.readFileSync(resolved, 'utf8'),
+    configPath || DEFAULT_CONFIG_PATH
+  );
 }
 
 /**
@@ -199,8 +307,8 @@ export function checkAntiWeedDiff(patch, options = {}) {
   for (const section of sections) {
     const lines = section.split(/\r?\n/);
     const header = lines[0] ?? '';
-    const match = header.match(/a\/(.+?)\s+b\/(.+)/);
-    const filePath = match?.[2] ?? match?.[1] ?? '(unknown)';
+    const { oldPath, newPath } = parseDiffHeaderPaths(header);
+    const filePath = newPath || oldPath || '(unknown)';
     const isIgnored = matchesIgnorePath(filePath, ignorePaths);
     const isNoisy = NOISY_DIFF_FILE_PATTERN.test(filePath) || isIgnored;
     const isPython = PYTHON_FILE_RE.test(filePath);
@@ -251,7 +359,7 @@ export function checkAntiWeedDiff(patch, options = {}) {
                 line: currentNewLine,
                 rule: rule.id,
                 message: rule.message,
-                snippet: body.trim().slice(0, 140),
+                snippet: redactSecrets(body.trim()).slice(0, 140),
               });
             }
           }
@@ -262,7 +370,7 @@ export function checkAntiWeedDiff(patch, options = {}) {
               line: currentNewLine,
               rule: 'no-raw-sql-interpolation',
               message: 'Raw template interpolation inside SQL query',
-              snippet: body.trim().slice(0, 140),
+              snippet: redactSecrets(body.trim()).slice(0, 140),
             });
           } else if (isPython && PYTHON_RAW_SQL_LINE_RE.test(body)) {
             violations.push({
@@ -270,7 +378,7 @@ export function checkAntiWeedDiff(patch, options = {}) {
               line: currentNewLine,
               rule: 'no-raw-sql-interpolation',
               message: 'Raw string interpolation inside Python SQL query',
-              snippet: body.trim().slice(0, 140),
+              snippet: redactSecrets(body.trim()).slice(0, 140),
             });
           } else if (isRust && RUST_RAW_SQL_LINE_RE.test(body)) {
             violations.push({
@@ -278,7 +386,7 @@ export function checkAntiWeedDiff(patch, options = {}) {
               line: currentNewLine,
               rule: 'no-raw-sql-interpolation',
               message: 'Raw format! interpolation inside Rust SQL query',
-              snippet: body.trim().slice(0, 140),
+              snippet: redactSecrets(body.trim()).slice(0, 140),
             });
           }
         }
@@ -310,7 +418,7 @@ export function checkAntiWeedDiff(patch, options = {}) {
             line: addedLinesBuffer[0]?.line ?? 1,
             rule: 'no-raw-sql-interpolation',
             message: 'Raw template interpolation inside multi-line SQL template literal',
-            snippet: literal.replace(/\s+/g, ' ').trim().slice(0, 140),
+            snippet: redactSecrets(literal.replace(/\s+/g, ' ').trim()).slice(0, 140),
           });
         }
       }
@@ -349,6 +457,7 @@ function parseArgs(argv) {
     base: process.env.BASE_REF || 'origin/main',
     diffFile: null,
     config: process.env.GOVERNANCE_CONFIG_PATH || null,
+    allowLocalConfig: false,
     maxDiffLines: Number.isFinite(envMaxDiff) ? envMaxDiff : null,
     warnOnly: process.env.WARN_ONLY === 'true',
     overrideLabel: process.env.GOVERNANCE_OVERRIDE_LABEL || DEFAULT_OVERRIDE_LABEL,
@@ -364,6 +473,8 @@ function parseArgs(argv) {
       args.diffFile = argv[++i];
     } else if (token === '--config' && argv[i + 1]) {
       args.config = argv[++i];
+    } else if (token === '--allow-local-config') {
+      args.allowLocalConfig = true;
     } else if (token === '--max-diff-lines' && argv[i + 1]) {
       args.maxDiffLines = Number.parseInt(argv[++i], 10);
     } else if (token === '--warn-only') {
@@ -429,7 +540,9 @@ function formatSummaryMarkdown(result) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const config = loadGovernanceConfig(args.config);
+  const config = loadGovernanceConfig(args.config, {
+    allowLocalConfig: args.allowLocalConfig,
+  });
   const maxDiffLines = args.maxDiffLines ?? config.maxDiffLines ?? 250;
   const patch = readDiff(args);
   const rawResult = checkAntiWeedDiff(patch, {

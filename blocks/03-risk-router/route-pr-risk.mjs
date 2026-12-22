@@ -99,16 +99,57 @@ export function matchesAnyGlob(filePath, patterns = []) {
   return false;
 }
 
-/**
- * Loads optional .governance/risk-rules.json and merges with defaults.
- * @param {string} [configPath]
- */
-export function loadRiskRules(configPath = '.governance/risk-rules.json') {
-  const resolved = path.resolve(configPath);
-  if (!fs.existsSync(resolved)) {
-    return { ...DEFAULT_RULES, configSource: 'built-in defaults' };
+function unquoteGitPath(raw) {
+  let s = raw.trim();
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    s = s.slice(1, -1).replace(/\\([\\"'tnr])/g, (_m, ch) => {
+      if (ch === 't') return '\t';
+      if (ch === 'n') return '\n';
+      if (ch === 'r') return '\r';
+      return ch;
+    });
   }
-  const raw = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  return s;
+}
+
+/**
+ * Parses oldPath and newPath from a `diff --git` header (without the leading `diff --git `).
+ * Handles git-quoted paths and spaces.
+ * @param {string} header
+ */
+export function parseDiffHeaderPaths(header) {
+  const line = (header ?? '').trim();
+  const quotedMatch = line.match(/^("(?:\\.|[^"\\])*"|\S+)\s+("(?:\\.|[^"\\])*"|\S+)$/);
+  if (quotedMatch) {
+    const rawOld = unquoteGitPath(quotedMatch[1]);
+    const rawNew = unquoteGitPath(quotedMatch[2]);
+    if (rawOld.startsWith('a/') && rawNew.startsWith('b/')) {
+      return { oldPath: rawOld.slice(2), newPath: rawNew.slice(2) };
+    }
+  }
+  const unquotedMatch = line.match(/^a\/(.+?)\s+b\/(.+)$/);
+  if (unquotedMatch) {
+    return { oldPath: unquotedMatch[1], newPath: unquotedMatch[2] };
+  }
+  const fallbackMatch = line.match(
+    /(?:"a\/((?:\\.|[^"\\])*)"|a\/(.+?))\s+(?:"b\/((?:\\.|[^"\\])*)"|b\/(.+))/
+  );
+  if (fallbackMatch) {
+    const oldRaw =
+      fallbackMatch[1] !== undefined
+        ? unquoteGitPath(`"${fallbackMatch[1]}"`)
+        : fallbackMatch[2];
+    const newRaw =
+      fallbackMatch[3] !== undefined
+        ? unquoteGitPath(`"${fallbackMatch[3]}"`)
+        : fallbackMatch[4];
+    return { oldPath: oldRaw ?? '', newPath: newRaw ?? '' };
+  }
+  return { oldPath: '', newPath: '' };
+}
+
+function parseRiskRulesJson(rawText, configSource) {
+  const raw = JSON.parse(rawText);
   return {
     tier2Critical: Array.isArray(raw.tier2Critical)
       ? raw.tier2Critical
@@ -123,15 +164,52 @@ export function loadRiskRules(configPath = '.governance/risk-rules.json') {
     highRiskKeywords: Array.isArray(raw.highRiskKeywords)
       ? raw.highRiskKeywords
       : DEFAULT_RULES.highRiskKeywords,
-    configSource: configPath,
+    configSource,
   };
 }
 
 /**
- * Extracts changed files and non-noisy changed line count from a unified git diff.
- * @param {string} patch
+ * Loads optional .governance/risk-rules.json and merges with defaults.
+ * In CI PR runs (when GITHUB_BASE_REF is set and allowLocalConfig is false),
+ * reads rules from `origin/<baseRef>` to prevent PR-HEAD self-tampering.
+ * @param {string} [configPath]
+ * @param {{ allowLocalConfig?: boolean, baseRef?: string, cwd?: string }} [options]
  */
-export function parseDiffMetadata(patch) {
+export function loadRiskRules(configPath = '.governance/risk-rules.json', options = {}) {
+  const allowLocalConfig = Boolean(options.allowLocalConfig);
+  const baseRef = (options.baseRef ?? process.env.GITHUB_BASE_REF ?? '').trim();
+  const cwd = options.cwd || process.cwd();
+
+  if (baseRef && !allowLocalConfig) {
+    const relPath = configPath.replace(/\\/g, '/').replace(/^\.\//, '');
+    const gitRef = baseRef.startsWith('origin/') ? baseRef : `origin/${baseRef}`;
+    const refSpec = `${gitRef}:${relPath}`;
+    try {
+      const rawText = execFileSync('git', ['show', refSpec], {
+        encoding: 'utf8',
+        cwd,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return parseRiskRulesJson(rawText, refSpec);
+    } catch {
+      return { ...DEFAULT_RULES, configSource: 'built-in defaults' };
+    }
+  }
+
+  const resolved = path.resolve(cwd, configPath);
+  if (!fs.existsSync(resolved)) {
+    return { ...DEFAULT_RULES, configSource: 'built-in defaults' };
+  }
+  return parseRiskRulesJson(fs.readFileSync(resolved, 'utf8'), configPath);
+}
+
+/**
+ * Extracts changed files and non-noisy changed line count from a unified git diff.
+ * Checks both oldPath and newPath against tier2Critical BEFORE skipping noisy files.
+ * @param {string} patch
+ * @param {string[]} [tier2Critical]
+ */
+export function parseDiffMetadata(patch, tier2Critical = DEFAULT_RULES.tier2Critical) {
   const files = new Set();
   let additions = 0;
   let deletions = 0;
@@ -143,18 +221,27 @@ export function parseDiffMetadata(patch) {
   const sections = patch.split(/^diff --git /m).filter(Boolean);
   for (const section of sections) {
     const lines = section.split(/\r?\n/);
-    const match = (lines[0] ?? '').match(/a\/(.+?)\s+b\/(.+)/);
-    const filePath = match?.[2] ?? match?.[1] ?? '';
-    if (!filePath) {
+    const { oldPath, newPath } = parseDiffHeaderPaths(lines[0] ?? '');
+    const paths = Array.from(new Set([oldPath, newPath].filter(Boolean)));
+    if (paths.length === 0) {
       continue;
     }
-    if (NOISY_DIFF_FILE_PATTERN.test(filePath)) {
-      if (LOCKFILE_PATTERN.test(filePath)) {
-        files.add(filePath);
+
+    // Check tier2Critical and lockfiles BEFORE skipping noisy patterns
+    for (const p of paths) {
+      if (matchesAnyGlob(p, tier2Critical) || LOCKFILE_PATTERN.test(p)) {
+        files.add(p);
       }
+    }
+
+    if (paths.every((p) => NOISY_DIFF_FILE_PATTERN.test(p))) {
       continue;
     }
-    files.add(filePath);
+
+    for (const p of paths) {
+      files.add(p);
+    }
+
     let inHunk = false;
     for (const line of lines) {
       if (line.startsWith('@@ ')) {
@@ -182,7 +269,7 @@ export function parseDiffMetadata(patch) {
  */
 export function classifyPrRisk(input) {
   const rules = input.rules ?? { ...DEFAULT_RULES, configSource: 'built-in defaults' };
-  const parsed = input.patch ? parseDiffMetadata(input.patch) : null;
+  const parsed = input.patch ? parseDiffMetadata(input.patch, rules.tier2Critical) : null;
   const files = input.files ?? parsed?.files ?? [];
   const diffLines =
     typeof input.diffLines === 'number' ? input.diffLines : parsed?.diffLines ?? 0;
@@ -253,6 +340,7 @@ function parseArgs(argv) {
     title: process.env.PR_TITLE || '',
     body: process.env.PR_BODY || '',
     config: process.env.RISK_RULES_PATH || '.governance/risk-rules.json',
+    allowLocalConfig: false,
     failOnCritical: false,
     json: false,
   };
@@ -269,6 +357,8 @@ function parseArgs(argv) {
       args.body = argv[++i];
     } else if (token === '--config' && argv[i + 1]) {
       args.config = argv[++i];
+    } else if (token === '--allow-local-config') {
+      args.allowLocalConfig = true;
     } else if (token === '--fail-on-critical') {
       args.failOnCritical = true;
     } else if (token === '--json') {
@@ -311,7 +401,9 @@ function formatSummaryMarkdown(result) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const rules = loadRiskRules(args.config);
+  const rules = loadRiskRules(args.config, {
+    allowLocalConfig: args.allowLocalConfig,
+  });
   const patch = readDiff(args);
   const result = classifyPrRisk({
     patch,

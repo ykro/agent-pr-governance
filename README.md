@@ -90,33 +90,44 @@ mkdir -p .github/scripts && \
   curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/04-hybrid-judge-cascade/judge-pr.mjs -o .github/scripts/judge-pr.mjs
 ```
 
-Then add the steps you want to your GitHub Actions workflow (or copy the full `workflow.example.yml` from each block, including Block 04's sticky PR comment step):
+Then add the steps you want to your GitHub Actions workflow (or copy the full `workflow.example.yml` from each block, including Block 04's sticky PR comment step). In production, pin `curl` download URLs and third-party GitHub Actions (`uses:`) to immutable release tags or full commit SHAs instead of `main` or mutable major tags, and pass untrusted PR metadata through `env:` rather than interpolating `${{ ... }}` directly inside `run:`:
 
 **Block 01 — Anti-Weed (`$0`)** ([docs](blocks/01-anti-weed/README.md))
 ```yaml
 - name: Anti-Weed Guardrails
-  run: node .github/scripts/check-guardrails.mjs --base origin/${{ github.base_ref }} --max-diff-lines 250
+  env:
+    BASE_REF: ${{ github.base_ref }}
+    PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+  run: node .github/scripts/check-guardrails.mjs --base "origin/$BASE_REF" --max-diff-lines 250
 ```
 
 **Block 02 — Untouchable Tests (`$0`)** ([docs](blocks/02-untouchable-tests/README.md))
 ```yaml
 - name: Untouchable Test Oracle
-  run: node .github/scripts/check-untouchable-tests.mjs --base origin/${{ github.base_ref }} --bugfix
+  env:
+    BASE_REF: ${{ github.base_ref }}
+    PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+  run: node .github/scripts/check-untouchable-tests.mjs --base "origin/$BASE_REF" --bugfix
 ```
 
 **Block 03 — Risk Router (`$0`)** ([docs](blocks/03-risk-router/README.md))
 ```yaml
 - name: PR Risk Router
-  run: node .github/scripts/route-pr-risk.mjs --base origin/${{ github.base_ref }} --title "${{ github.event.pull_request.title }}"
+  env:
+    BASE_REF: ${{ github.base_ref }}
+    PR_TITLE: ${{ github.event.pull_request.title }}
+  run: node .github/scripts/route-pr-risk.mjs --base "origin/$BASE_REF" --title "$PR_TITLE"
 ```
 
 **Block 04 — Hybrid Judge Cascade (`GEMINI_API_KEY` + `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`)** ([docs](blocks/04-hybrid-judge-cascade/README.md))
 ```yaml
 - name: Hybrid Judge Cascade
   env:
+    BASE_REF: ${{ github.base_ref }}
+    CODER_MODEL: ${{ vars.CODER_MODEL || 'anthropic/claude-sonnet-5.6' }}
     GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
     OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-  run: node .github/scripts/judge-pr.mjs --base origin/${{ github.base_ref }} --coder-model "${{ vars.CODER_MODEL || 'anthropic/claude-sonnet-5.6' }}"
+  run: node .github/scripts/judge-pr.mjs --base "origin/$BASE_REF" --coder-model "$CODER_MODEL"
 ```
 
 ---

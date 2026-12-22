@@ -5,7 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { checkAntiWeedDiff } from './check-guardrails.mjs';
+import {
+  checkAntiWeedDiff,
+  loadGovernanceConfig,
+  matchesIgnorePath,
+  parseDiffHeaderPaths,
+  redactSecrets,
+} from './check-guardrails.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(__dirname, 'check-guardrails.mjs');
@@ -356,4 +362,93 @@ index 1111111..2222222 100644
   assert.equal(res.totalLines, 2);
   assert.equal(res.violations.length, 1);
   assert.equal(res.violations[0].rule, 'no-suppression');
+});
+
+test('redacts secret tokens from logged snippets in violations', () => {
+  const secretDiff = `diff --git a/src/config.ts b/src/config.ts
+index 1111111..2222222 100644
+--- a/src/config.ts
++++ b/src/config.ts
+@@ -1,2 +1,5 @@
++  const key = "sk-proj-abc1234567890xyz"; // @ts-ignore
++  const gh = "ghp_1234567890abcdefghij1234567890abcd"; // temporary workaround
++  const aws = "AKIAIOSFODNN7EXAMPLE"; // eslint-disable-next-line
+`;
+  const res = checkAntiWeedDiff(secretDiff, { maxDiffLines: 250 });
+  assert.equal(res.passed, false);
+  assert.equal(res.violations.length, 3);
+  for (const v of res.violations) {
+    assert.ok(!v.snippet.includes('sk-proj-abc1234567890xyz'));
+    assert.ok(!v.snippet.includes('ghp_1234567890abcdefghij'));
+    assert.ok(!v.snippet.includes('AKIAIOSFODNN7EXAMPLE'));
+    assert.ok(v.snippet.includes('[REDACTED_SECRET]'));
+  }
+  assert.equal(
+    redactSecrets('AIzaSyD-1234567890abcdefghijklmno'),
+    '[REDACTED_SECRET]'
+  );
+  assert.equal(
+    redactSecrets('-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----'),
+    '[REDACTED_SECRET]'
+  );
+});
+
+test('matchesIgnorePath matches path segments/prefixes instead of raw substrings', () => {
+  assert.equal(matchesIgnorePath('dist/bundle.js', ['dist']), true);
+  assert.equal(matchesIgnorePath('packages/web/dist/index.js', ['dist']), true);
+  assert.equal(matchesIgnorePath('src/distance.ts', ['dist']), false);
+  assert.equal(matchesIgnorePath('src/redistribute.ts', ['dist']), false);
+  assert.equal(matchesIgnorePath('db/migrations/001.ts', ['migrations/']), true);
+  assert.equal(matchesIgnorePath('src/migrations_helper.ts', ['migrations/']), false);
+  assert.deepEqual(parseDiffHeaderPaths('"a/src/my \\"file\\".ts" "b/src/my \\"file\\".ts"'), {
+    oldPath: 'src/my "file".ts',
+    newPath: 'src/my "file".ts',
+  });
+});
+
+test('loads .governance/config.json from origin/<GITHUB_BASE_REF> to prevent PR-HEAD self-tampering', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anti-weed-git-cfg-'));
+  try {
+    const git = (args) =>
+      execFileSync('git', args, { cwd: tmpDir, encoding: 'utf8', stdio: 'pipe' });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test User']);
+    fs.mkdirSync(path.join(tmpDir, '.governance'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, '.governance', 'config.json'),
+      JSON.stringify({ maxDiffLines: 10, ignorePaths: ['generated/'] }),
+      'utf8'
+    );
+    git(['add', '.governance/config.json']);
+    git(['commit', '-m', 'base config']);
+    git(['update-ref', 'refs/remotes/origin/main', 'HEAD']);
+
+    // Simulate PR HEAD tampering with .governance/config.json
+    fs.writeFileSync(
+      path.join(tmpDir, '.governance', 'config.json'),
+      JSON.stringify({ maxDiffLines: 999999, ignorePaths: ['src/'] }),
+      'utf8'
+    );
+
+    const ciConfig = loadGovernanceConfig(null, { baseRef: 'main', cwd: tmpDir });
+    assert.equal(ciConfig.maxDiffLines, 10);
+    assert.deepEqual(ciConfig.ignorePaths, ['generated/']);
+    assert.equal(ciConfig.configSource, 'origin/main:.governance/config.json');
+
+    const localOverride = loadGovernanceConfig(null, {
+      baseRef: 'main',
+      allowLocalConfig: true,
+      cwd: tmpDir,
+    });
+    assert.equal(localOverride.maxDiffLines, 999999);
+    assert.deepEqual(localOverride.ignorePaths, ['src/']);
+
+    // Missing config on base ref falls back cleanly to defaults
+    const missingBase = loadGovernanceConfig(null, { baseRef: 'nonexistent', cwd: tmpDir });
+    assert.equal(missingBase.maxDiffLines, null);
+    assert.deepEqual(missingBase.ignorePaths, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

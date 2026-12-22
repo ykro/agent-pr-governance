@@ -6,12 +6,22 @@ import { fileURLToPath } from 'node:url';
 
 const MAX_CHECKS = 5;
 const MAX_DIFF_CHARS = 12_000;
+const MAX_SPEC_CHARS = 4_000;
+const FETCH_TIMEOUT_MS = 45_000;
+const RETRY_DELAYS_MS = [500, 1500];
 const DEFAULT_MAX_OUTPUT_TOKENS = 8192;
 const DEFAULT_L1_MODEL = 'gemini-helium';
 const DEFAULT_L2_MODEL = 'anthropic/claude-sonnet-5.6';
+const DEFAULT_OVERRIDE_LABEL = 'governance:override';
 
 const NOISY_DIFF_FILE_PATTERN =
   /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|Cargo\.lock)$|(^|\/)dist\/|\.min\.(js|css)$/i;
+
+const SECRET_FILE_PATTERN =
+  /(^|\/)(\.env[^/]*|id_rsa[^/]*|[^/]+\.(pem|key|p12))$/i;
+
+const SECRET_VALUE_RE =
+  /(?:sk-[a-zA-Z0-9_-]{12,}|ghp_[a-zA-Z0-9]{20,}|github_pat_[a-zA-Z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|-----BEGIN [A-Z ]*PRIVATE KEY-----)/g;
 
 const UI_FILE_PATTERN =
   /(^|\/)(frontend|web|components|styles|pages)\/|\.(tsx|jsx|vue|svelte|css|scss|html)$/i;
@@ -124,30 +134,191 @@ export function checkCrossFamily(coderModel, judgeModels) {
 }
 
 /**
- * Strips lockfiles, dist/, minified bundles, and binary patches before sending to an LLM.
+ * Scrubs known secret token formats from text before logging or prompting.
+ * @param {string} text
+ */
+export function redactSecrets(text) {
+  if (!text || typeof text !== 'string') return text ?? '';
+  return text.replace(SECRET_VALUE_RE, '[REDACTED_SECRET]');
+}
+
+function containsSecret(text) {
+  if (!text || typeof text !== 'string') return false;
+  SECRET_VALUE_RE.lastIndex = 0;
+  return SECRET_VALUE_RE.test(text);
+}
+
+/**
+ * Sanitizes upstream HTTP error bodies to prevent secret or token leakage in logs.
+ * @param {string} text
+ */
+export function sanitizeErrorBody(text) {
+  if (!text || typeof text !== 'string') return '';
+  return redactSecrets(text)
+    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/([?&](?:api_?key|key|token)=)[^&\s"']+/gi, '$1[REDACTED]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+}
+
+function unquoteGitPath(raw) {
+  let s = raw.trim();
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    s = s.slice(1, -1).replace(/\\([\\"'tnr])/g, (_m, ch) => {
+      if (ch === 't') return '\t';
+      if (ch === 'n') return '\n';
+      if (ch === 'r') return '\r';
+      return ch;
+    });
+  }
+  return s;
+}
+
+/**
+ * Parses oldPath and newPath from a `diff --git` header (without the leading `diff --git `).
+ * Handles git-quoted paths and spaces.
+ * @param {string} header
+ */
+export function parseDiffHeaderPaths(header) {
+  const line = (header ?? '').trim();
+  const quotedMatch = line.match(/^("(?:\\.|[^"\\])*"|\S+)\s+("(?:\\.|[^"\\])*"|\S+)$/);
+  if (quotedMatch) {
+    const rawOld = unquoteGitPath(quotedMatch[1]);
+    const rawNew = unquoteGitPath(quotedMatch[2]);
+    if (rawOld.startsWith('a/') && rawNew.startsWith('b/')) {
+      return { oldPath: rawOld.slice(2), newPath: rawNew.slice(2) };
+    }
+  }
+  const unquotedMatch = line.match(/^a\/(.+?)\s+b\/(.+)$/);
+  if (unquotedMatch) {
+    return { oldPath: unquotedMatch[1], newPath: unquotedMatch[2] };
+  }
+  const fallbackMatch = line.match(
+    /(?:"a\/((?:\\.|[^"\\])*)"|a\/(.+?))\s+(?:"b\/((?:\\.|[^"\\])*)"|b\/(.+))/
+  );
+  if (fallbackMatch) {
+    const oldRaw =
+      fallbackMatch[1] !== undefined
+        ? unquoteGitPath(`"${fallbackMatch[1]}"`)
+        : fallbackMatch[2];
+    const newRaw =
+      fallbackMatch[3] !== undefined
+        ? unquoteGitPath(`"${fallbackMatch[3]}"`)
+        : fallbackMatch[4];
+    return { oldPath: oldRaw ?? '', newPath: newRaw ?? '' };
+  }
+  return { oldPath: '', newPath: '' };
+}
+
+/**
+ * Checks whether PR_LABELS contains the configured audited override label.
+ * @param {string} prLabelsRaw
+ * @param {string} overrideLabel
+ */
+export function hasOverrideLabel(prLabelsRaw, overrideLabel = DEFAULT_OVERRIDE_LABEL) {
+  if (!prLabelsRaw || !overrideLabel) return false;
+  const target = overrideLabel.trim().toLowerCase();
+  if (!target) return false;
+
+  let labels = [];
+  const trimmed = prLabelsRaw.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        labels = parsed.map((item) => (typeof item === 'string' ? item : item?.name ?? ''));
+      }
+    } catch {
+      labels = trimmed.split(/[,\n]/);
+    }
+  } else {
+    labels = trimmed.split(/[,\n]/);
+  }
+
+  return labels.some((label) => label.trim().toLowerCase() === target);
+}
+
+/**
+ * Inspects and filters a unified git diff:
+ * - Drops secret/key files (.env*, *.pem, *.key, *.p12, id_rsa*) and replaces them with a redacted notice.
+ * - Scrubs known secret patterns from all diff chunks.
+ * - Strips lockfiles, dist/, minified bundles, and binary patches.
  * @param {string} patch
  */
-export function filterJudgeDiff(patch) {
-  if (!patch || !patch.trim()) return '';
-  if (!patch.includes('diff --git ')) return patch.trim();
+export function inspectAndFilterJudgeDiff(patch) {
+  if (!patch || !patch.trim()) {
+    return { filteredDiff: '', sections: [], secretDetections: [] };
+  }
 
-  const sections = patch.split(/^diff --git /m).filter(Boolean);
-  const kept = [];
-  for (const section of sections) {
+  const secretDetections = [];
+  if (!patch.includes('diff --git ')) {
+    const trimmed = patch.trim();
+    if (containsSecret(trimmed)) {
+      secretDetections.push({ type: 'secret-pattern', file: '(diff)' });
+    }
+    const scrubbed = redactSecrets(trimmed);
+    return {
+      filteredDiff: scrubbed,
+      sections: [{ oldPath: '', newPath: '', text: scrubbed, isSensitive: false }],
+      secretDetections,
+    };
+  }
+
+  const rawSections = patch.split(/^diff --git /m).filter(Boolean);
+  const keptSections = [];
+
+  for (const section of rawSections) {
     const firstNewline = section.indexOf('\n');
     const header = firstNewline === -1 ? section : section.slice(0, firstNewline);
-    const match = header.match(/a\/(.+?)\s+b\/(.+)/);
-    const oldPath = match?.[1] ?? '';
-    const newPath = match?.[2] ?? '';
+    const { oldPath, newPath } = parseDiffHeaderPaths(header);
+    const displayPath = newPath || oldPath || '(unknown)';
+
+    // Drop secret/key files BEFORE checking noisy patterns
+    if (SECRET_FILE_PATTERN.test(oldPath) || SECRET_FILE_PATTERN.test(newPath)) {
+      secretDetections.push({ type: 'secret-file', file: displayPath });
+      const notice = `diff --git a/${oldPath || displayPath} b/${newPath || displayPath}\n[REDACTED: secret or key file omitted]\n`;
+      keptSections.push({
+        oldPath,
+        newPath,
+        text: notice,
+        isSensitive: true,
+      });
+      continue;
+    }
+
     if (NOISY_DIFF_FILE_PATTERN.test(oldPath) || NOISY_DIFF_FILE_PATTERN.test(newPath)) {
       continue;
     }
     if (/^Binary files .* differ$/m.test(section) || /^GIT binary patch$/m.test(section)) {
       continue;
     }
-    kept.push(`diff --git ${section}`);
+
+    if (containsSecret(section)) {
+      secretDetections.push({ type: 'secret-pattern', file: displayPath });
+    }
+
+    const scrubbed = redactSecrets(`diff --git ${section}`);
+    const isSensitive =
+      SENSITIVE_PATH_PATTERN.test(oldPath) || SENSITIVE_PATH_PATTERN.test(newPath);
+    keptSections.push({ oldPath, newPath, text: scrubbed, isSensitive });
   }
-  return kept.join('').trim();
+
+  const filteredDiff = keptSections
+    .map((s) => s.text)
+    .join('')
+    .trim();
+
+  return { filteredDiff, sections: keptSections, secretDetections };
+}
+
+/**
+ * Strips lockfiles, dist/, minified bundles, and binary patches, and redacts secret files/tokens.
+ * @param {string} patch
+ */
+export function filterJudgeDiff(patch) {
+  return inspectAndFilterJudgeDiff(patch).filteredDiff;
 }
 
 export function parseDiffSummary(patch) {
@@ -163,11 +334,9 @@ export function parseDiffSummary(patch) {
     const sections = patch.split(/^diff --git /m).filter(Boolean);
     for (const section of sections) {
       const lines = section.split(/\r?\n/);
-      const match = (lines[0] ?? '').match(/a\/(.+?)\s+b\/(.+)/);
-      const filePath = match?.[2] ?? match?.[1] ?? '';
-      if (filePath) {
-        files.add(filePath);
-      }
+      const { oldPath, newPath } = parseDiffHeaderPaths(lines[0] ?? '');
+      if (oldPath) files.add(oldPath);
+      if (newPath) files.add(newPath);
       let inHunk = false;
       for (const line of lines) {
         if (line.startsWith('@@ ')) {
@@ -272,22 +441,24 @@ export function normalizeVerdict(raw) {
     ...rawChecks.filter((c) => c.passed),
   ].slice(0, MAX_CHECKS);
 
+  const pass = raw.pass === true;
+
   const score =
     typeof raw.score === 'number' && Number.isFinite(raw.score)
       ? Math.max(0, Math.min(100, Math.round(raw.score)))
-      : raw.pass
+      : pass
         ? 90
         : 35;
 
   const summary =
     typeof raw.summary === 'string' && raw.summary.trim()
       ? raw.summary.trim()
-      : raw.pass
+      : pass
         ? 'Approved by judge.'
         : 'Rejected by judge.';
 
   return {
-    pass: Boolean(raw.pass),
+    pass,
     score,
     summary,
     checks,
@@ -300,10 +471,36 @@ function estimateCostUsd(model, inputTokens, outputTokens) {
   return Number(cost.toFixed(6));
 }
 
-async function callLiteLLM(model, userPrompt) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Performs fetch with AbortSignal.timeout(45_000) and 2 retries with exponential backoff
+ * (500ms, 1500ms) on HTTP 429 or 5xx responses.
+ */
+export async function fetchWithRetry(url, init, retryDelaysMs = RETRY_DELAYS_MS) {
+  const delays = Array.isArray(retryDelaysMs) ? retryDelaysMs : RETRY_DELAYS_MS;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    const res = await fetch(url, {
+      ...init,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    const isRetryable = res.status === 429 || (res.status >= 500 && res.status < 600);
+    if (!isRetryable || attempt === delays.length) {
+      return res;
+    }
+    if (typeof res.text === 'function') {
+      await res.text().catch(() => '');
+    }
+    await sleep(delays[attempt]);
+  }
+}
+
+export async function callLiteLLM(model, userPrompt) {
   const baseUrl = process.env.LITELLM_BASE_URL.replace(/\/+$/, '');
   const apiKey = process.env.LITELLM_API_KEY || 'sk-local';
-  const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+  const res = await fetchWithRetry(`${baseUrl}/v1/chat/completions`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -318,15 +515,16 @@ async function callLiteLLM(model, userPrompt) {
         { role: 'user', content: userPrompt },
       ],
     }),
-    signal: AbortSignal.timeout(45_000),
   });
   if (!res.ok) {
-    throw new Error(`LiteLLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    throw new Error(`LiteLLM HTTP ${res.status}: ${sanitizeErrorBody(await res.text())}`);
   }
-  const headerCost = Number.parseFloat(res.headers.get('x-litellm-response-cost') || '');
+  const headerCost = Number.parseFloat(res.headers?.get?.('x-litellm-response-cost') || '');
   const data = await res.json();
   if (data?.error) {
-    throw new Error(`LiteLLM error: ${data.error.message || JSON.stringify(data.error).slice(0, 200)}`);
+    throw new Error(
+      `LiteLLM error: ${sanitizeErrorBody(data.error.message || JSON.stringify(data.error))}`
+    );
   }
   const content = data?.choices?.[0]?.message?.content ?? '';
   const finishReason = data?.choices?.[0]?.finish_reason ?? null;
@@ -372,17 +570,16 @@ export async function callGeminiDirect(model, userPrompt) {
     throw new Error('GEMINI_API_KEY is not set');
   }
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-  const res = await fetch(url, {
+  const res = await fetchWithRetry(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'x-goog-api-key': apiKey,
     },
     body: JSON.stringify(buildGeminiRequestBody(model, userPrompt)),
-    signal: AbortSignal.timeout(45_000),
   });
   if (!res.ok) {
-    throw new Error(`Gemini API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    throw new Error(`Gemini API HTTP ${res.status}: ${sanitizeErrorBody(await res.text())}`);
   }
   const data = await res.json();
   const content =
@@ -407,7 +604,7 @@ export async function callOpenRouter(model, userPrompt) {
   if (!apiKey) {
     throw new Error('OPENROUTER_API_KEY is not set');
   }
-  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+  const res = await fetchWithRetry('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -424,15 +621,14 @@ export async function callOpenRouter(model, userPrompt) {
         { role: 'user', content: userPrompt },
       ],
     }),
-    signal: AbortSignal.timeout(45_000),
   });
   if (!res.ok) {
-    throw new Error(`OpenRouter HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    throw new Error(`OpenRouter HTTP ${res.status}: ${sanitizeErrorBody(await res.text())}`);
   }
   const data = await res.json();
   if (data?.error) {
     throw new Error(
-      `OpenRouter error: ${data.error.message || JSON.stringify(data.error).slice(0, 200)}`
+      `OpenRouter error: ${sanitizeErrorBody(data.error.message || JSON.stringify(data.error))}`
     );
   }
   const content = data?.choices?.[0]?.message?.content ?? '';
@@ -447,13 +643,13 @@ export async function callOpenRouter(model, userPrompt) {
   return { model, content, finishReason, inputTokens, outputTokens, costUsd };
 }
 
-async function callAnthropicDirect(model, userPrompt) {
+export async function callAnthropicDirect(model, userPrompt) {
   const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('ANTHROPIC_API_KEY is not set');
   }
   const apiModel = model.replace(/^anthropic\//i, '').replace(/\./g, '-');
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
+  const res = await fetchWithRetry('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -466,10 +662,9 @@ async function callAnthropicDirect(model, userPrompt) {
       system: JUDGE_SYSTEM_PROMPT,
       messages: [{ role: 'user', content: userPrompt }],
     }),
-    signal: AbortSignal.timeout(45_000),
   });
   if (!res.ok) {
-    throw new Error(`Anthropic API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    throw new Error(`Anthropic API HTTP ${res.status}: ${sanitizeErrorBody(await res.text())}`);
   }
   const data = await res.json();
   const content =
@@ -487,24 +682,89 @@ async function callAnthropicDirect(model, userPrompt) {
   };
 }
 
-async function defaultInvokeModel(stage, model, userPrompt, mockOptions) {
+export async function callOpenAIDirect(model, userPrompt) {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('OPENAI_API_KEY is not set');
+  }
+  const apiModel = model.replace(/^openai\//i, '');
+  const res = await fetchWithRetry('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: apiModel,
+      temperature: 0,
+      max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+      messages: [
+        { role: 'system', content: JUDGE_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`OpenAI API HTTP ${res.status}: ${sanitizeErrorBody(await res.text())}`);
+  }
+  const data = await res.json();
+  if (data?.error) {
+    throw new Error(
+      `OpenAI error: ${sanitizeErrorBody(data.error.message || JSON.stringify(data.error))}`
+    );
+  }
+  const content = data?.choices?.[0]?.message?.content ?? '';
+  const finishReason = data?.choices?.[0]?.finish_reason ?? null;
+  const inputTokens = data?.usage?.prompt_tokens ?? 0;
+  const outputTokens = data?.usage?.completion_tokens ?? 0;
+  return {
+    model,
+    content,
+    finishReason,
+    inputTokens,
+    outputTokens,
+    costUsd: estimateCostUsd(model, inputTokens, outputTokens),
+  };
+}
+
+export async function defaultInvokeModel(stage, model, userPrompt, mockOptions) {
   if (mockOptions?.enabled) {
     return runMockJudge(stage, model, userPrompt, mockOptions);
   }
   if (process.env.LITELLM_BASE_URL) {
     return callLiteLLM(model, userPrompt);
   }
-  if (stage === 'l2' && process.env.OPENROUTER_API_KEY?.trim()) {
-    return callOpenRouter(model, userPrompt);
-  }
   const family = detectModelFamily(model);
+  if (family === 'gemini') {
+    if (process.env.GEMINI_API_KEY?.trim()) {
+      return callGeminiDirect(model, userPrompt);
+    }
+    if (process.env.OPENROUTER_API_KEY?.trim()) {
+      return callOpenRouter(model, userPrompt);
+    }
+    return callGeminiDirect(model, userPrompt);
+  }
   if (family === 'anthropic') {
     if (process.env.OPENROUTER_API_KEY?.trim()) {
       return callOpenRouter(model, userPrompt);
     }
     return callAnthropicDirect(model, userPrompt);
   }
-  return callGeminiDirect(model, userPrompt);
+  if (family === 'openai') {
+    if (process.env.OPENAI_API_KEY?.trim()) {
+      return callOpenAIDirect(model, userPrompt);
+    }
+    if (process.env.OPENROUTER_API_KEY?.trim()) {
+      return callOpenRouter(model, userPrompt);
+    }
+    throw new Error(`OPENAI_API_KEY or OPENROUTER_API_KEY is not set for model "${model}"`);
+  }
+  if (process.env.OPENROUTER_API_KEY?.trim()) {
+    return callOpenRouter(model, userPrompt);
+  }
+  throw new Error(
+    `No provider configured for model "${model}": set OPENROUTER_API_KEY or LITELLM_BASE_URL`
+  );
 }
 
 function runMockJudge(stage, model, userPrompt, mockOptions) {
@@ -581,10 +841,73 @@ export async function evaluatePr(params) {
   const invokeModel = params.invokeModel || defaultInvokeModel;
   const mockOptions = params.mockOptions || { enabled: false };
 
-  const filteredDiff = filterJudgeDiff(params.patch ?? '');
+  const { filteredDiff, sections, secretDetections } = inspectAndFilterJudgeDiff(params.patch ?? '');
   const diffSummary = parseDiffSummary(filteredDiff);
+
+  // 0. Deterministic secret & .env fail-closed guard (never send secrets to any LLM)
+  if (secretDetections.length > 0) {
+    const affectedFiles = Array.from(new Set(secretDetections.map((d) => d.file)));
+    return {
+      pass: false,
+      score: 0,
+      summary: `Judge evaluation blocked (fail-closed): secret or key material detected in ${affectedFiles.join(', ')}; redacted and never sent to an LLM.`,
+      checks: [
+        {
+          name: 'secret-redaction',
+          passed: false,
+          detail: `Detected ${secretDetections.length} secret/key exposure(s) in ${affectedFiles.join(', ')}. Remove secrets and rotate credentials.`,
+        },
+      ],
+      stage: 'blocked-secret',
+      judgeModel: 'deterministic-secret-guard (blocked)',
+      escalated: false,
+      escalationReasons: ['secret-detected'],
+      diffTruncated: false,
+      crossFamily: {
+        compliant: true,
+        coderFamily: detectModelFamily(coderModel),
+        judgeFamily: 'none',
+        warning: null,
+      },
+      cost: { l1Usd: 0, l2Usd: 0, totalUsd: 0 },
+      diffSummary,
+    };
+  }
+
+  // 0b. Empty filtered diff fast path ($0)
+  if (!filteredDiff || diffSummary.totalLines === 0) {
+    return {
+      pass: true,
+      score: 95,
+      summary: 'Skipped LLM Judge (filtered diff is empty after stripping lockfiles/binaries).',
+      checks: [],
+      stage: 'skipped-empty-filtered',
+      judgeModel: 'deterministic-fast-path (skipped)',
+      escalated: false,
+      escalationReasons: [],
+      diffTruncated: false,
+      crossFamily: {
+        compliant: true,
+        coderFamily: detectModelFamily(coderModel),
+        judgeFamily: 'none',
+        warning: null,
+      },
+      cost: { l1Usd: 0, l2Usd: 0, totalUsd: 0 },
+      diffSummary,
+    };
+  }
+
   const diffTruncated = filteredDiff.length > MAX_DIFF_CHARS;
-  const promptDiff = diffTruncated ? filteredDiff.slice(0, MAX_DIFF_CHARS) : filteredDiff;
+  let orderedDiff = filteredDiff;
+  if (diffTruncated && sections.length > 1) {
+    const sensitiveSections = sections.filter((s) => s.isSensitive);
+    const otherSections = sections.filter((s) => !s.isSensitive);
+    orderedDiff = [...sensitiveSections, ...otherSections]
+      .map((s) => s.text)
+      .join('')
+      .trim();
+  }
+  const promptDiff = diffTruncated ? orderedDiff.slice(0, MAX_DIFF_CHARS) : orderedDiff;
 
   // 1. Trivial <40-line fast path ($0) — never skip when diff is truncated
   if (!diffTruncated && isTrivialDiff(diffSummary, riskTier)) {
@@ -604,15 +927,19 @@ export async function evaluatePr(params) {
     };
   }
 
+  const boundedSpec =
+    redactSecrets((params.spec?.trim() || '').slice(0, MAX_SPEC_CHARS)) ||
+    '(No specification provided)';
+
   const promptParts = [
     '## PR Specification',
-    params.spec?.trim() || '(No specification provided)',
+    boundedSpec,
     '',
     '## Filtered Git Diff',
   ];
   if (diffTruncated) {
     promptParts.push(
-      `WARNING: diff truncated from ${filteredDiff.length} to ${MAX_DIFF_CHARS} chars. Lines past ${MAX_DIFF_CHARS} chars were omitted; treat omitted sections as unverified.`
+      `WARNING: diff truncated from ${filteredDiff.length} to ${MAX_DIFF_CHARS} chars (security-sensitive files prioritized first). Lines past ${MAX_DIFF_CHARS} chars were omitted; treat omitted sections as unverified.`
     );
   }
   promptParts.push('```diff', promptDiff || '(empty diff)', '```');
@@ -640,12 +967,19 @@ export async function evaluatePr(params) {
     };
   };
 
-  // 2. Direct L2 escalation for tier2_critical
-  if (riskTier === 'tier2_critical') {
-    const directReasons = ['riskTier=tier2_critical'];
+  // 2. Direct L2 escalation for tier2_critical or truncated diffs (>12,000 chars)
+  if (riskTier === 'tier2_critical' || diffTruncated) {
+    const directReasons = [];
+    if (riskTier === 'tier2_critical') {
+      directReasons.push('riskTier=tier2_critical');
+    }
     if (diffTruncated) {
       directReasons.push(`diff truncated (${filteredDiff.length} > ${MAX_DIFF_CHARS} chars)`);
     }
+    const routeLabel =
+      riskTier === 'tier2_critical' && !diffTruncated
+        ? 'tier2_critical'
+        : directReasons.join('; ');
     try {
       const l2Res = await invokeModel('l2', l2Model, userPrompt, mockOptions);
       const parsed = parseJudgeJson(l2Res.content);
@@ -665,7 +999,7 @@ export async function evaluatePr(params) {
       return {
         pass,
         score: normalized.score,
-        summary: `[tier2_critical routed directly to ${l2Res.model}] ${normalized.summary}`,
+        summary: `[${routeLabel} routed directly to ${l2Res.model}] ${normalized.summary}`,
         checks: normalized.checks,
         stage: 'l2-direct',
         judgeModel: `${l2Res.model} (direct-senior)`,
@@ -791,6 +1125,9 @@ function parseArgs(argv) {
     coderModel: process.env.CODER_MODEL || 'unknown',
     spec: process.env.PR_SPEC || '',
     strictCrossFamily: false,
+    warnOnly: process.env.WARN_ONLY === 'true',
+    overrideLabel: process.env.GOVERNANCE_OVERRIDE_LABEL || DEFAULT_OVERRIDE_LABEL,
+    prLabels: process.env.PR_LABELS || '',
     mock: false,
     mockL1Verdict: null,
     mockL2Verdict: null,
@@ -808,6 +1145,8 @@ function parseArgs(argv) {
       args.spec = fs.readFileSync(path.resolve(argv[++i]), 'utf8');
     }
     else if (token === '--strict-cross-family') args.strictCrossFamily = true;
+    else if (token === '--warn-only') args.warnOnly = true;
+    else if (token === '--override-label' && argv[i + 1]) args.overrideLabel = argv[++i];
     else if (token === '--mock') args.mock = true;
     else if (token === '--mock-l1-verdict' && argv[i + 1]) args.mockL1Verdict = argv[++i];
     else if (token === '--mock-l2-verdict' && argv[i + 1]) args.mockL2Verdict = argv[++i];
@@ -835,7 +1174,13 @@ function readDiff(args) {
 }
 
 function formatSummaryMarkdown(result) {
-  const status = result.pass ? 'PASS' : 'FAIL';
+  const status = result.pass
+    ? 'PASS'
+    : result.overridden
+      ? 'OVERRIDDEN'
+      : result.warnOnly
+        ? 'WARN-ONLY'
+        : 'FAIL';
   const lines = [
     `### Hybrid Judge Cascade: ${status} (${result.score}/100)`,
     '',
@@ -844,6 +1189,12 @@ function formatSummaryMarkdown(result) {
     `- Cross-Family Guard: \`${result.crossFamily.compliant ? 'COMPLIANT' : 'WARNING'}\``,
     `- Summary: ${result.summary}`,
   ];
+  if (result.overridden) {
+    lines.push(`- Audited override: \`${result.overrideLabel}\``);
+  }
+  if (result.warnOnly && !result.pass) {
+    lines.push('- Rollout mode: `--warn-only` (exit 0)');
+  }
   if (result.diffTruncated) {
     lines.push(`- Truncation: \`true\` (diff exceeded ${MAX_DIFF_CHARS} chars; Senior Judge escalation enforced)`);
   }
@@ -863,7 +1214,7 @@ function formatSummaryMarkdown(result) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const patch = readDiff(args);
-  const result = await evaluatePr({
+  const rawResult = await evaluatePr({
     patch,
     riskTier: args.riskTier,
     coderModel: args.coderModel,
@@ -876,6 +1227,14 @@ async function main() {
     },
   });
 
+  const overridden = !rawResult.pass && hasOverrideLabel(args.prLabels, args.overrideLabel);
+  const result = {
+    ...rawResult,
+    warnOnly: args.warnOnly,
+    overridden,
+    overrideLabel: overridden ? args.overrideLabel : null,
+  };
+
   if (process.env.GITHUB_STEP_SUMMARY) {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatSummaryMarkdown(result), 'utf8');
   }
@@ -883,11 +1242,24 @@ async function main() {
   if (args.json) {
     console.log(JSON.stringify(result, null, 2));
   } else {
-    const status = result.pass ? 'PASS' : 'FAIL';
+    const status = result.pass
+      ? 'PASS'
+      : result.overridden
+        ? 'OVERRIDDEN'
+        : result.warnOnly
+          ? 'WARN-ONLY'
+          : 'FAIL';
     console.log(
       `Hybrid Judge ${status} (${result.score}/100) | model=${result.judgeModel} | cost=$${result.cost.totalUsd.toFixed(6)}`
     );
     console.log(`Summary: ${result.summary}`);
+    if (result.overridden) {
+      console.warn(
+        `AUDIT OVERRIDE: Bypassing Hybrid Judge failure due to label "${result.overrideLabel}".`
+      );
+    } else if (result.warnOnly && !result.pass) {
+      console.warn('WARN-ONLY: Exited 0 despite Hybrid Judge failure.');
+    }
     if (result.diffTruncated) {
       console.warn(
         `Truncation: diff exceeded ${MAX_DIFF_CHARS} chars; Senior Judge escalation enforced.`
@@ -901,7 +1273,10 @@ async function main() {
     }
   }
 
-  process.exit(result.pass ? 0 : 1);
+  if (result.pass || result.overridden || result.warnOnly) {
+    process.exit(0);
+  }
+  process.exit(1);
 }
 
 const isMain =
