@@ -5,23 +5,74 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TEST_FILE_PATTERN =
-  /(^|\/)(__tests__|tests|test|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/i;
+  /(^|\/)(__tests__|tests|test|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)(test_[^/]+\.py|[^/]+_test\.py|conftest\.py|[^/]+_test\.rs)$/i;
+
+const PYTHON_FILE_RE = /\.py$/i;
+const RUST_FILE_RE = /\.rs$/i;
 
 const ASSERTION_PATTERN =
-  /\b(expect\s*\(|assert\s*\(|assert\.[a-zA-Z]+|should\.[a-zA-Z]+|toBe|toEqual|toStrictEqual|toContain|toThrow|rejects|resolves)\b/;
+  /\b(expect\s*\(|assert\s*\(|assert\.[a-zA-Z]+|should\.[a-zA-Z]+|toBe|toEqual|toStrictEqual|toContain|toThrow|rejects|resolves|self\.assert[A-Za-z_]*\s*\(|pytest\.raises\s*\()\b|\bassert\s+(?!=)|\b(?:assert|assert_eq|assert_ne|debug_assert|debug_assert_eq|debug_assert_ne)!\s*\(/;
 
 const SKIP_PATTERN =
-  /\b(test|it|describe)\s*\.\s*(skip|only)\s*\(|\b(xit|xdescribe|xtest)\s*\(/;
+  /\b(test|it|describe)\s*\.\s*(skip|only)\s*\(|\b(xit|xdescribe|xtest)\s*\(|@pytest\.mark\.(?:skip(?:if)?|xfail)\b|@unittest\.skip(?:If|Unless)?\b|\bpytest\.skip\s*\(|#\[\s*ignore(?:\s*=[^]]*)?\s*\]/;
+
+const RUST_INLINE_TEST_CONTEXT_PATTERN =
+  /#\[\s*cfg\s*\(\s*test\s*\)\s*\]|\bmod\s+tests?\b|#\[\s*test\s*\]/;
+const RUST_TEST_ATTR_PATTERN = /#\[\s*test\s*\]/;
+const RUST_INLINE_TEST_REMOVAL_PATTERN =
+  /#\[\s*test\s*\]|\b(?:assert|assert_eq|assert_ne|debug_assert|debug_assert_eq|debug_assert_ne)!\s*\(/;
+const RUST_IGNORE_PATTERN = /#\[\s*ignore(?:\s*=[^]]*)?\s*\]/;
 
 const COMMENT_ONLY_LINE_PATTERN = /^(\/\/|\/\*|\*|\*\/)/;
+const PYTHON_COMMENT_ONLY_LINE_PATTERN = /^#/;
 
-const IMPORT_START_PATTERN =
+const JS_IMPORT_START_PATTERN =
   /^\s*import(?:\s+type)?\s+(?:\*|\{|['"]|[A-Za-z_$])/;
 
-const IMPORT_END_PATTERN =
+const JS_IMPORT_END_PATTERN =
   /(?:^|\s)from\s+['"][^'"]+['"]\s*;?\s*$|^\s*import\s+['"][^'"]+['"]\s*;?\s*$/;
 
-const TEST_BLOCK_PATTERN = /\b(it|test|describe)\s*\(/;
+const PY_IMPORT_START_PATTERN =
+  /^\s*(?:import\s+[A-Za-z_]|from\s+[A-Za-z0-9_.]+\s+import\s+)/;
+
+const RS_IMPORT_START_PATTERN = /^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+/;
+const RS_IMPORT_END_PATTERN = /;\s*(?:\/\/.*)?$/;
+
+const TEST_BLOCK_PATTERN =
+  /\b(it|test|describe)\s*\(|^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]*\s*\(|#\[\s*test\s*\]/;
+
+/**
+ * Returns true if the given file path is recognized as a TS/JS, Python, or Rust test file.
+ * @param {string} filePath
+ */
+export function isTestFile(filePath) {
+  return TEST_FILE_PATTERN.test(filePath);
+}
+
+function isImportStart(body, isPython, isRust) {
+  if (isPython) return PY_IMPORT_START_PATTERN.test(body);
+  if (isRust) return RS_IMPORT_START_PATTERN.test(body);
+  return JS_IMPORT_START_PATTERN.test(body);
+}
+
+function isImportEnd(body, isPython, isRust, isStartLine = false) {
+  if (isPython) {
+    if (body.trimEnd().endsWith('\\')) return false;
+    if (isStartLine) {
+      return !body.includes('(') || body.includes(')');
+    }
+    return body.includes(')');
+  }
+  if (isRust) {
+    return RS_IMPORT_END_PATTERN.test(body);
+  }
+  return JS_IMPORT_END_PATTERN.test(body);
+}
+
+function isCommentOnlyLine(trimmed, isPython) {
+  if (isPython) return PYTHON_COMMENT_ONLY_LINE_PATTERN.test(trimmed);
+  return COMMENT_ONLY_LINE_PATTERN.test(trimmed);
+}
 
 const DEFAULT_CONFIG_PATH = '.governance/config.json';
 const DEFAULT_OVERRIDE_LABEL = 'governance:override';
@@ -141,7 +192,62 @@ export function checkUntouchableTests(patch, options = {}) {
     const match = header.match(/a\/(.+?)\s+b\/(.+)/);
     const filePath = match?.[2] ?? match?.[1] ?? '(unknown)';
 
-    if (!TEST_FILE_PATTERN.test(filePath)) {
+    const isPython = PYTHON_FILE_RE.test(filePath);
+    const isRust = RUST_FILE_RE.test(filePath);
+    const matchedTestPath = isTestFile(filePath);
+
+    const hunks = [];
+    let currentHunk = null;
+    for (const line of lines) {
+      if (line.startsWith('+++') || line.startsWith('---')) {
+        continue;
+      }
+      if (line.startsWith('@@ ')) {
+        if (currentHunk && currentHunk.lines.length > 0) {
+          hunks.push(currentHunk);
+        }
+        currentHunk = { header: line, lines: [], isRustInlineTest: false };
+        continue;
+      }
+      if (line.startsWith('+') || line.startsWith('-') || line.startsWith(' ')) {
+        if (!currentHunk) {
+          currentHunk = { header: '', lines: [], isRustInlineTest: false };
+        }
+        currentHunk.lines.push(line);
+      }
+    }
+    if (currentHunk && currentHunk.lines.length > 0) {
+      hunks.push(currentHunk);
+    }
+
+    let hasRustInlineTestViolation = false;
+    if (!matchedTestPath && isRust) {
+      for (const hunk of hunks) {
+        const hasTestContext =
+          RUST_INLINE_TEST_CONTEXT_PATTERN.test(hunk.header) ||
+          hunk.lines.some((line) => RUST_INLINE_TEST_CONTEXT_PATTERN.test(line.slice(1)));
+        const hasAddedIgnore = hunk.lines.some(
+          (line) => line.startsWith('+') && RUST_IGNORE_PATTERN.test(line.slice(1))
+        );
+        const hasRemovedTestAttr = hunk.lines.some(
+          (line) => line.startsWith('-') && RUST_TEST_ATTR_PATTERN.test(line.slice(1))
+        );
+        const hasRemovedInlineAssertion =
+          hasTestContext &&
+          hunk.lines.some(
+            (line) => line.startsWith('-') && RUST_INLINE_TEST_REMOVAL_PATTERN.test(line.slice(1))
+          );
+
+        if (hasTestContext || hasAddedIgnore || hasRemovedTestAttr) {
+          hunk.isRustInlineTest = true;
+        }
+        if (hasAddedIgnore || hasRemovedTestAttr || hasRemovedInlineAssertion) {
+          hasRustInlineTestViolation = true;
+        }
+      }
+    }
+
+    if (!matchedTestPath && !hasRustInlineTestViolation) {
       continue;
     }
 
@@ -152,7 +258,7 @@ export function checkUntouchableTests(patch, options = {}) {
 
     testFilesTouched.push(filePath);
 
-    if (lines.some((line) => line.startsWith('deleted file mode'))) {
+    if (matchedTestPath && lines.some((line) => line.startsWith('deleted file mode'))) {
       violations.push({
         file: filePath,
         rule: 'deleted-test-file',
@@ -166,45 +272,28 @@ export function checkUntouchableTests(patch, options = {}) {
     let addedAssertions = 0;
     let firstRemovedCodeLine = null;
 
-    const hunks = [];
-    let currentHunk = [];
-    for (const line of lines) {
-      if (line.startsWith('+++') || line.startsWith('---')) {
-        continue;
-      }
-      if (line.startsWith('@@ ')) {
-        if (currentHunk.length > 0) {
-          hunks.push(currentHunk);
-        }
-        currentHunk = [];
-        continue;
-      }
-      if (line.startsWith('+') || line.startsWith('-') || line.startsWith(' ')) {
-        currentHunk.push(line);
-      }
-    }
-    if (currentHunk.length > 0) {
-      hunks.push(currentHunk);
-    }
-
     for (const hunk of hunks) {
+      if (!matchedTestPath && !hunk.isRustInlineTest) {
+        continue;
+      }
+
       let hunkHasAddedImport = false;
       let inNewImport = false;
-      for (const line of hunk) {
+      for (const line of hunk.lines) {
         const body = line.slice(1);
         if (line.startsWith(' ')) {
-          if (IMPORT_START_PATTERN.test(body)) {
-            inNewImport = !IMPORT_END_PATTERN.test(body);
-          } else if (inNewImport && IMPORT_END_PATTERN.test(body)) {
+          if (isImportStart(body, isPython, isRust)) {
+            inNewImport = !isImportEnd(body, isPython, isRust, true);
+          } else if (inNewImport && isImportEnd(body, isPython, isRust, false)) {
             inNewImport = false;
           }
         } else if (line.startsWith('+')) {
-          if (IMPORT_START_PATTERN.test(body)) {
+          if (isImportStart(body, isPython, isRust)) {
             hunkHasAddedImport = true;
-            inNewImport = !IMPORT_END_PATTERN.test(body);
+            inNewImport = !isImportEnd(body, isPython, isRust, true);
           } else if (inNewImport) {
             hunkHasAddedImport = true;
-            if (IMPORT_END_PATTERN.test(body)) {
+            if (isImportEnd(body, isPython, isRust, false)) {
               inNewImport = false;
             }
           }
@@ -212,12 +301,12 @@ export function checkUntouchableTests(patch, options = {}) {
       }
 
       let inOldImport = false;
-      for (const line of hunk) {
+      for (const line of hunk.lines) {
         const body = line.slice(1);
         if (line.startsWith(' ')) {
-          if (IMPORT_START_PATTERN.test(body)) {
-            inOldImport = !IMPORT_END_PATTERN.test(body);
-          } else if (inOldImport && IMPORT_END_PATTERN.test(body)) {
+          if (isImportStart(body, isPython, isRust)) {
+            inOldImport = !isImportEnd(body, isPython, isRust, true);
+          } else if (inOldImport && isImportEnd(body, isPython, isRust, false)) {
             inOldImport = false;
           }
           continue;
@@ -240,13 +329,23 @@ export function checkUntouchableTests(patch, options = {}) {
             removedAssertions += 1;
           }
 
+          if (!matchedTestPath) {
+            // Inline Rust #[cfg(test)] mode: only flag removed test attributes/assertions in bugfix mode
+            if (isBugfix && RUST_INLINE_TEST_REMOVAL_PATTERN.test(body)) {
+              if (firstRemovedCodeLine === null) {
+                firstRemovedCodeLine = body.trim().slice(0, 140);
+              }
+            }
+            continue;
+          }
+
           let isImportRemoval = false;
-          if (IMPORT_START_PATTERN.test(body)) {
+          if (isImportStart(body, isPython, isRust)) {
             isImportRemoval = true;
-            inOldImport = !IMPORT_END_PATTERN.test(body);
+            inOldImport = !isImportEnd(body, isPython, isRust, true);
           } else if (inOldImport) {
             isImportRemoval = true;
-            if (IMPORT_END_PATTERN.test(body)) {
+            if (isImportEnd(body, isPython, isRust, false)) {
               inOldImport = false;
             }
           }
@@ -262,7 +361,7 @@ export function checkUntouchableTests(patch, options = {}) {
             const trimmed = body.trim();
             if (
               trimmed.length > 0 &&
-              !COMMENT_ONLY_LINE_PATTERN.test(trimmed) &&
+              !isCommentOnlyLine(trimmed, isPython) &&
               !(isImportRemoval && hunkHasAddedImport)
             ) {
               if (firstRemovedCodeLine === null) {

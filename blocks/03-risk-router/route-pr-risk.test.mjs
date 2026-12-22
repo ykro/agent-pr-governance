@@ -95,6 +95,65 @@ index 1111111..2222222 100644
   }
 });
 
+test('classifies Python and Rust manifests/lockfiles as tier2_critical', () => {
+  const polyglotCriticalPaths = [
+    'pyproject.toml',
+    'services/api/pyproject.toml',
+    'requirements.txt',
+    'requirements-dev.txt',
+    'uv.lock',
+    'poetry.lock',
+    'Cargo.toml',
+    'crates/core/Cargo.toml',
+    'Cargo.lock',
+  ];
+
+  for (const criticalPath of polyglotCriticalPaths) {
+    const res = classifyPrRisk({ files: [criticalPath], diffLines: 5, title: 'Update deps' });
+    assert.equal(res.riskTier, 'tier2_critical', `Expected ${criticalPath} to be tier2_critical`);
+    assert.equal(res.requiredReviewers, 2);
+    assert.equal(res.autoMergeAllowed, false);
+  }
+
+  const cargoLockDiff = `diff --git a/Cargo.lock b/Cargo.lock
+index 1111111..2222222 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1,2 +1,3 @@
+ version = 3
++[[package]]
+`;
+  const cargoLockRes = classifyPrRisk({ patch: cargoLockDiff, title: 'Bump Cargo.lock' });
+  assert.equal(cargoLockRes.riskTier, 'tier2_critical');
+  assert.equal(cargoLockRes.requiredReviewers, 2);
+  assert.ok(cargoLockRes.reasons.some((r) => r.includes('Cargo.lock')));
+});
+
+test('escalates security routing, middleware, sanitization, and URL/password parsing paths to tier2_critical', () => {
+  const securityRoutingPaths = [
+    'src/middleware/serve-static/index.ts',
+    'src/adapter/deno/serve-static.ts',
+    'src/helper/proxy/index.ts',
+    'src/middleware/cors/index.ts',
+    'src/middleware/csrf/index.ts',
+    'src/utils/sanitize.ts',
+    'url/src/lib.rs',
+    'src/users/password_reset.py',
+  ];
+
+  for (const criticalPath of securityRoutingPaths) {
+    const res = classifyPrRisk({
+      files: [criticalPath],
+      diffLines: 12,
+      title: 'Fix edge case',
+    });
+    assert.equal(res.riskTier, 'tier2_critical', `Expected ${criticalPath} to be tier2_critical`);
+    assert.equal(res.requiredReviewers, 2);
+    assert.equal(res.autoMergeAllowed, false);
+    assert.ok(res.reasons.some((r) => r.includes(criticalPath)));
+  }
+});
+
 test('loads custom .governance/risk-rules.json and honors CLI --fail-on-critical', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risk-router-test-'));
   const customConfig = path.join(tmpDir, 'risk-rules.json');

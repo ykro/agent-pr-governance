@@ -15,11 +15,30 @@ const DEFAULT_RULES = {
     '**/scim/**',
     '**/passkey/**',
     '**/crypto/**',
+    '**/serve-static/**',
+    '**/*serve-static*',
+    '**/proxy/**',
+    '**/*proxy*',
+    '**/cors/**',
+    '**/*cors*',
+    '**/csrf/**',
+    '**/*csrf*',
+    '**/sanitize/**',
+    '**/*sanitize*',
+    '**/password/**',
+    '**/*password*',
+    'url/src/lib.rs',
     '**/.env*',
     '.github/workflows/**',
     '**/package.json',
     '**/pnpm-lock.yaml',
     '**/package-lock.json',
+    '**/pyproject.toml',
+    '**/requirements*.txt',
+    '**/uv.lock',
+    '**/poetry.lock',
+    '**/Cargo.toml',
+    '**/Cargo.lock',
     '**/Dockerfile*',
   ],
   tier1Standard: ['src/**', 'packages/**', 'lib/**', 'app/**'],
@@ -47,12 +66,13 @@ const DEFAULT_RULES = {
 };
 
 const LOW_RISK_FILE_PATTERN =
-  /(\.(md|mdx|txt)$|(^|\/)(README|CHANGELOG|LICENSE|docs\/|tests\/|test\/|__tests__\/|e2e\/)|\.(test|spec)\.[cm]?[jt]sx?$)/i;
+  /(\.(md|mdx|txt)$|(^|\/)(README|CHANGELOG|LICENSE|docs\/|tests\/|test\/|__tests__\/|e2e\/)|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)(test_[^/]+\.py|[^/]+_test\.py|conftest\.py|[^/]+_test\.rs)$)/i;
 
-const LOCKFILE_PATTERN = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$/i;
+const LOCKFILE_PATTERN =
+  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|Cargo\.lock)$/i;
 
 const NOISY_DIFF_FILE_PATTERN =
-  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|(^|\/)dist\/|\.min\.(js|css)$/i;
+  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|Cargo\.lock)$|(^|\/)dist\/|\.min\.(js|css)$/i;
 
 /**
  * Converts a simple glob pattern (*, **, ?) into a RegExp and tests a normalized path.

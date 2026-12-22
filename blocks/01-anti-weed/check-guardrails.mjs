@@ -5,7 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const NOISY_DIFF_FILE_PATTERN =
-  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|(^|\/)dist\/|\.min\.(js|css)$/i;
+  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|Cargo\.lock)$|(^|\/)dist\/|\.min\.(js|css)$/i;
+
+const PYTHON_FILE_RE = /\.py$/i;
+const PYTHON_TEST_FILE_RE =
+  /(^|\/)(?:tests\/.*\.py|test_[^/]+\.py|[^/]+_test\.py)$/i;
+const RUST_FILE_RE = /\.rs$/i;
 
 const LINE_RULES = [
   {
@@ -20,10 +25,50 @@ const LINE_RULES = [
   },
 ];
 
+const PYTHON_LINE_RULES = [
+  {
+    id: 'no-suppression',
+    pattern: /#\s*(?:type:\s*ignore\b|noqa\b|pylint:\s*disable\b)/i,
+    message: 'Disallowed Python type or lint suppression directive',
+  },
+  {
+    id: 'no-excuse-comment',
+    pattern: /#\s*hack\s*:/i,
+    message: 'Disallowed LLM excuse comment',
+  },
+];
+
+const PYTHON_TEST_LINE_RULES = [
+  {
+    id: 'no-suppression',
+    pattern: /#\s*(?:noqa\b|pylint:\s*disable\b)/i,
+    message: 'Disallowed Python lint suppression directive',
+  },
+  {
+    id: 'no-excuse-comment',
+    pattern: /#\s*hack\s*:/i,
+    message: 'Disallowed LLM excuse comment',
+  },
+];
+
+const RUST_LINE_RULES = [
+  {
+    id: 'no-suppression',
+    pattern: /#!?\[\s*allow\s*\([^)]*\b(?:warnings|clippy::all|unused)\b[^)]*\)\s*\]/,
+    message: 'Disallowed broad Rust lint suppression attribute',
+  },
+];
+
 const SQL_STATEMENT_RE =
   /\b(?:SELECT\b[\s\S]*?\bFROM\b|UPDATE\b[\s\S]*?\bSET\b|DELETE\s+FROM\b|INSERT\s+INTO\b)/;
 const RAW_SQL_LINE_RE =
   /\b(?:SELECT\b[^`]*?\bFROM\b|UPDATE\b[^`]*?\bSET\b|DELETE\s+FROM\b|INSERT\s+INTO\b|ORDER\s+BY\b|WHERE\b)[^`]*?\$\{|\b(?:SELECT\b[^`]*?\$\{[^`]*?\bFROM\b|UPDATE\b[^`]*?\$\{[^`]*?\bSET\b)/;
+
+const PYTHON_RAW_SQL_LINE_RE =
+  /\b(?:f|fr|rf)(?:"""|'''|["'])[^\n]*\b(?:SELECT\b[^\n]*\bFROM\b|INSERT\s+INTO\b|UPDATE\b[^\n]*\bSET\b|DELETE\s+FROM\b)[^\n]*\{|\b(?:f|fr|rf)(?:"""|'''|["'])[^\n]*\b(?:SELECT\b|UPDATE\b)[^\n]*\{[^\n]*\b(?:FROM|SET)\b|["'][^\n]*\b(?:SELECT\b[^\n]*\bFROM\b|INSERT\s+INTO\b|UPDATE\b[^\n]*\bSET\b|DELETE\s+FROM\b)[^\n]*["']\s*\.format\s*\(/;
+
+const RUST_RAW_SQL_LINE_RE =
+  /\bformat!\s*\(\s*r?#*["'][^\n]*\b(?:SELECT\b[^\n]*\bFROM\b|INSERT\s+INTO\b|UPDATE\b[^\n]*\bSET\b|DELETE\s+FROM\b)[^\n]*\{|\bformat!\s*\(\s*r?#*["'][^\n]*\b(?:SELECT\b|UPDATE\b)[^\n]*\{[^\n]*\b(?:FROM|SET)\b/;
 
 const DEFAULT_CONFIG_PATH = '.governance/config.json';
 const DEFAULT_OVERRIDE_LABEL = 'governance:override';
@@ -158,6 +203,14 @@ export function checkAntiWeedDiff(patch, options = {}) {
     const filePath = match?.[2] ?? match?.[1] ?? '(unknown)';
     const isIgnored = matchesIgnorePath(filePath, ignorePaths);
     const isNoisy = NOISY_DIFF_FILE_PATTERN.test(filePath) || isIgnored;
+    const isPython = PYTHON_FILE_RE.test(filePath);
+    const isPythonTest = isPython && PYTHON_TEST_FILE_RE.test(filePath);
+    const isRust = RUST_FILE_RE.test(filePath);
+    const activeLineRules = isPython
+      ? [...LINE_RULES, ...(isPythonTest ? PYTHON_TEST_LINE_RULES : PYTHON_LINE_RULES)]
+      : isRust
+        ? [...LINE_RULES, ...RUST_LINE_RULES]
+        : LINE_RULES;
 
     if (isIgnored) {
       ignoredFiles.push(filePath);
@@ -187,8 +240,10 @@ export function checkAntiWeedDiff(patch, options = {}) {
         addedLinesBuffer.push({ line: currentNewLine, text: body });
 
         if (!isNoisy) {
-          for (const rule of LINE_RULES) {
-            if (rule.pattern.test(body)) {
+          const matchedRuleIds = new Set();
+          for (const rule of activeLineRules) {
+            if (!matchedRuleIds.has(rule.id) && rule.pattern.test(body)) {
+              matchedRuleIds.add(rule.id);
               violations.push({
                 file: filePath,
                 line: currentNewLine,
@@ -205,6 +260,22 @@ export function checkAntiWeedDiff(patch, options = {}) {
               line: currentNewLine,
               rule: 'no-raw-sql-interpolation',
               message: 'Raw template interpolation inside SQL query',
+              snippet: body.trim().slice(0, 140),
+            });
+          } else if (isPython && PYTHON_RAW_SQL_LINE_RE.test(body)) {
+            violations.push({
+              file: filePath,
+              line: currentNewLine,
+              rule: 'no-raw-sql-interpolation',
+              message: 'Raw string interpolation inside Python SQL query',
+              snippet: body.trim().slice(0, 140),
+            });
+          } else if (isRust && RUST_RAW_SQL_LINE_RE.test(body)) {
+            violations.push({
+              file: filePath,
+              line: currentNewLine,
+              rule: 'no-raw-sql-interpolation',
+              message: 'Raw format! interpolation inside Rust SQL query',
               snippet: body.trim().slice(0, 140),
             });
           }

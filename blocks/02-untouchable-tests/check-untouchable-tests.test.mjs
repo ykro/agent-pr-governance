@@ -244,3 +244,152 @@ index 1111111..2222222 100644
 function SNEAKY_DIFF_WRAPPER(diff) {
   return diff;
 }
+
+test('enforces Untouchable Tests on Python test files (clean additive regression vs skipped/weakened)', () => {
+  const pyCleanDiff = `diff --git a/tests/test_client.py b/tests/test_client.py
+index 1111111..2222222 100644
+--- a/tests/test_client.py
++++ b/tests/test_client.py
+@@ -1,4 +1,4 @@
+-from httpx import Client
++from httpx import Client, TimeoutException
+ import pytest
+ 
+ def test_existing():
+@@ -12,2 +12,8 @@ def test_existing():
+     assert resp.status_code == 200
++
++def test_timeout_regression():
++    with pytest.raises(TimeoutException):
++        Client().get("https://example.test/slow")
+`;
+
+  const cleanRes = checkUntouchableTests(pyCleanDiff, { isBugfix: true });
+  assert.equal(cleanRes.passed, true);
+  assert.equal(cleanRes.violations.length, 0);
+  assert.deepEqual(cleanRes.testFilesTouched, ['tests/test_client.py']);
+
+  const pySneakyDiff = `diff --git a/auth_test.py b/auth_test.py
+index 1111111..3333333 100644
+--- a/auth_test.py
++++ b/auth_test.py
+@@ -5,6 +5,6 @@ import pytest
++@pytest.mark.skip(reason="flaky")
+ def test_expired_token():
+-    assert verify_token(expired) is False
+-    self.assertEqual(audit_count(), 1)
++    pytest.skip("temporary")
+`;
+
+  const sneakyRes = checkUntouchableTests(pySneakyDiff, { isBugfix: true });
+  assert.equal(sneakyRes.passed, false);
+  const rules = new Set(sneakyRes.violations.map((v) => v.rule));
+  assert.ok(rules.has('skipped-or-focused-test'));
+  assert.ok(rules.has('removed-assertions'));
+  assert.ok(rules.has('untouchable-test-oracle'));
+});
+
+test('enforces Untouchable Tests on Rust test files and inline #[cfg(test)] modules', () => {
+  const rsCleanDiff = `diff --git a/tests/parser_test.rs b/tests/parser_test.rs
+index 1111111..2222222 100644
+--- a/tests/parser_test.rs
++++ b/tests/parser_test.rs
+@@ -1,3 +1,3 @@
+-use crate::parser::parse;
++use crate::parser::{parse, ParseError};
+ 
+ #[test]
+ fn parses_valid_input() {
+@@ -8,2 +8,8 @@ fn parses_valid_input() {
+     assert_eq!(parse("ok").unwrap(), 1);
+ }
++
++#[test]
++fn rejects_empty_input() {
++    assert_ne!(parse(""), Ok(1));
++    assert!(matches!(parse(""), Err(ParseError::Empty)));
++}
+`;
+
+  const cleanRes = checkUntouchableTests(rsCleanDiff, { isBugfix: true });
+  assert.equal(cleanRes.passed, true);
+  assert.equal(cleanRes.violations.length, 0);
+  assert.deepEqual(cleanRes.testFilesTouched, ['tests/parser_test.rs']);
+
+  const rsProductionOnlyDiff = `diff --git a/src/parser.rs b/src/parser.rs
+index 1111111..2222222 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -4,3 +4,3 @@ pub fn parse(input: &str) -> Result<usize, ParseError> {
+-    Ok(input.len())
++    if input.is_empty() { Err(ParseError::Empty) } else { Ok(input.len()) }
+ }
+`;
+  const prodRes = checkUntouchableTests(rsProductionOnlyDiff, { isBugfix: true });
+  assert.equal(prodRes.passed, true);
+  assert.equal(prodRes.testFilesTouched.length, 0);
+
+  const rsInlineWeakenedDiff = `diff --git a/src/parser.rs b/src/parser.rs
+index 1111111..3333333 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -40,6 +40,6 @@ mod tests {
+     #[test]
++    #[ignore]
+     fn checks_boundary() {
+-        assert_eq!(parse("a").unwrap(), 1);
+-        assert!(parse("").is_err());
++        assert!(true);
+     }
+ }
+`;
+
+  const inlineRes = checkUntouchableTests(rsInlineWeakenedDiff, { isBugfix: true });
+  assert.equal(inlineRes.passed, false);
+  const rules = new Set(inlineRes.violations.map((v) => v.rule));
+  assert.ok(rules.has('skipped-or-focused-test'));
+  assert.ok(rules.has('removed-assertions'));
+  assert.ok(rules.has('untouchable-test-oracle'));
+});
+
+test('allows removing production debug_assert! in Rust source files while still blocking assertions inside #[cfg(test)]', () => {
+  const rsProdDebugAssertRemovalDiff = `diff --git a/url/src/lib.rs b/url/src/lib.rs
+index 1111111..2222222 100644
+--- a/url/src/lib.rs
++++ b/url/src/lib.rs
+@@ -1120,6 +1120,5 @@ impl Url {
+     pub fn password(&self) -> Option<&str> {
+-        debug_assert!(self.serialization.len() > 0);
+         if self.has_authority() {
+             self.slice_password()
+         } else {
+             None
+         }
+     }
+`;
+
+  const prodRes = checkUntouchableTests(rsProdDebugAssertRemovalDiff, { isBugfix: true });
+  assert.equal(prodRes.passed, true);
+  assert.equal(prodRes.violations.length, 0);
+  assert.equal(prodRes.testFilesTouched.length, 0);
+
+  const rsCfgTestRemovalDiff = `diff --git a/url/src/lib.rs b/url/src/lib.rs
+index 1111111..3333333 100644
+--- a/url/src/lib.rs
++++ b/url/src/lib.rs
+@@ -2400,7 +2400,6 @@ impl Url {
+ #[cfg(test)]
+ mod tests {
+     #[test]
+     fn parses_password() {
+-        assert_eq!(Url::parse("http://user:pass@example.com").unwrap().password(), Some("pass"));
+         assert!(true);
+     }
+ }
+`;
+
+  const cfgTestRes = checkUntouchableTests(rsCfgTestRemovalDiff, { isBugfix: true });
+  assert.equal(cfgTestRes.passed, false);
+  const rules = new Set(cfgTestRes.violations.map((v) => v.rule));
+  assert.ok(rules.has('untouchable-test-oracle'));
+});

@@ -7,25 +7,41 @@ import { fileURLToPath } from 'node:url';
 const MAX_CHECKS = 5;
 const MAX_DIFF_CHARS = 12_000;
 const DEFAULT_L1_MODEL = process.env.JUDGE_L1_MODEL || 'gemini-helium';
-const DEFAULT_L2_MODEL = process.env.JUDGE_L2_MODEL || 'claude-sonnet-5-5';
+const DEFAULT_L2_MODEL = process.env.JUDGE_L2_MODEL || 'anthropic/claude-sonnet-5.6';
 
 const NOISY_DIFF_FILE_PATTERN =
-  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|(^|\/)dist\/|\.min\.(js|css)$/i;
+  /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|Cargo\.lock)$|(^|\/)dist\/|\.min\.(js|css)$/i;
 
 const UI_FILE_PATTERN =
-  /(^|\/)(client|components|styles|pages)\/|\.(tsx|jsx|css|scss|html)$/i;
+  /(^|\/)(frontend|web|components|styles|pages)\/|\.(tsx|jsx|vue|svelte|css|scss|html)$/i;
 
 const SENSITIVE_PATH_PATTERN =
   /(auth|payment|payments|billing|security|jwt|scim|passkey|crypto|\.env)/i;
 
+const TEST_FILE_PATTERN =
+  /(^|\/)(__tests__|tests|test|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)(test_[^/]+\.py|[^/]+_test\.py|conftest\.py|[^/]+_test\.rs)$/i;
+
 const CORE_BACKEND_PATTERN =
   /(^|\/)src\/(server|modules|api|core)\/|\.(service|routes|controller|repository)\.[cm]?[jt]sx?$/i;
+
+const POLYGLOT_PROD_SOURCE_PATTERN = /\.(py|rs)$/i;
+
+export function isUiFile(filePath) {
+  return UI_FILE_PATTERN.test(filePath);
+}
+
+export function isCoreBackendFile(filePath) {
+  if (CORE_BACKEND_PATTERN.test(filePath)) return true;
+  return POLYGLOT_PROD_SOURCE_PATTERN.test(filePath) && !TEST_FILE_PATTERN.test(filePath);
+}
 
 // Per-1M token USD pricing table for direct API cost accounting
 const MODEL_PRICING_PER_1M = {
   'gemini-helium': { input: 1.5, output: 7.5 },
   'gemini-4-hydrogen': { input: 0.5, output: 1.5 },
   'gemini-2.5-flash': { input: 0.3, output: 2.5 },
+  'anthropic/claude-sonnet-5.6': { input: 2.0, output: 10.0 },
+  'claude-sonnet-5-6': { input: 2.0, output: 10.0 },
   'claude-sonnet-5-5': { input: 3.0, output: 15.0 },
   'claude-3-7-sonnet-latest': { input: 3.0, output: 15.0 },
 };
@@ -165,8 +181,8 @@ export function isTrivialDiff(diffSummary, riskTier = 'tier1_standard') {
   if (diffSummary.totalLines <= 0 || diffSummary.totalLines >= 40) return false;
   if (diffSummary.files.length === 0) return false;
   if (diffSummary.files.some((f) => SENSITIVE_PATH_PATTERN.test(f))) return false;
-  if (diffSummary.files.some((f) => UI_FILE_PATTERN.test(f))) return false;
-  if (diffSummary.files.some((f) => CORE_BACKEND_PATTERN.test(f))) return false;
+  if (diffSummary.files.some((f) => isUiFile(f))) return false;
+  if (diffSummary.files.some((f) => isCoreBackendFile(f))) return false;
   return true;
 }
 
@@ -348,11 +364,51 @@ export async function callGeminiDirect(model, userPrompt) {
   };
 }
 
+export async function callOpenRouter(model, userPrompt) {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('OPENROUTER_API_KEY is not set');
+  }
+  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      'HTTP-Referer': 'https://github.com/ykro/agent-pr-governance',
+      'X-Title': 'agent-pr-governance',
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      max_tokens: 2048,
+      messages: [
+        { role: 'system', content: JUDGE_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (!res.ok) {
+    throw new Error(`OpenRouter HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  }
+  const data = await res.json();
+  const content = data?.choices?.[0]?.message?.content ?? '';
+  const inputTokens = data?.usage?.prompt_tokens ?? 0;
+  const outputTokens = data?.usage?.completion_tokens ?? 0;
+  const reportedCost = Number(data?.usage?.cost);
+  const costUsd =
+    Number.isFinite(reportedCost) && reportedCost > 0
+      ? Number(reportedCost.toFixed(6))
+      : estimateCostUsd(model, inputTokens, outputTokens);
+  return { model, content, inputTokens, outputTokens, costUsd };
+}
+
 async function callAnthropicDirect(model, userPrompt) {
   const apiKey = process.env.ANTHROPIC_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('ANTHROPIC_API_KEY is not set');
   }
+  const apiModel = model.replace(/^anthropic\//i, '').replace(/\./g, '-');
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -361,7 +417,7 @@ async function callAnthropicDirect(model, userPrompt) {
       'anthropic-version': '2023-06-01',
     },
     body: JSON.stringify({
-      model,
+      model: apiModel,
       max_tokens: 2048,
       system: JUDGE_SYSTEM_PROMPT,
       messages: [{ role: 'user', content: userPrompt }],
@@ -392,8 +448,14 @@ async function defaultInvokeModel(stage, model, userPrompt, mockOptions) {
   if (process.env.LITELLM_BASE_URL) {
     return callLiteLLM(model, userPrompt);
   }
+  if (stage === 'l2' && process.env.OPENROUTER_API_KEY?.trim()) {
+    return callOpenRouter(model, userPrompt);
+  }
   const family = detectModelFamily(model);
   if (family === 'anthropic') {
+    if (process.env.OPENROUTER_API_KEY?.trim()) {
+      return callOpenRouter(model, userPrompt);
+    }
     return callAnthropicDirect(model, userPrompt);
   }
   return callGeminiDirect(model, userPrompt);
@@ -592,7 +654,7 @@ export async function evaluatePr(params) {
   }
   const l1Verdict = normalizeVerdict(l1Parsed);
 
-  // 4. Determine whether to escalate to Level 2 (Claude Sonnet 5.5)
+  // 4. Determine whether to escalate to Level 2 (Claude Sonnet 5.6)
   const escalationReasons = [];
   if (!l1Verdict.pass) {
     escalationReasons.push('Level 1 returned FAIL');

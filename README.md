@@ -74,7 +74,7 @@ Adopt one block or all four. Each block ships as a standalone `.mjs` script with
 | [`01-anti-weed`](blocks/01-anti-weed/) | `$0` | `<2s` | Rejects `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, raw SQL template interpolation, LLM excuse comments, and oversized PRs (`>250` lines) | Copy [`workflow.example.yml`](blocks/01-anti-weed/workflow.example.yml) |
 | [`02-untouchable-tests`](blocks/02-untouchable-tests/) | `$0` | `<1s` | Rejects deleted test files, `.skip`/`.only` calls, net removed assertions, and edits to existing tests during bugfixes (exempts pure additive `import` expansions) | Copy [`workflow.example.yml`](blocks/02-untouchable-tests/workflow.example.yml) |
 | [`03-risk-router`](blocks/03-risk-router/) | `$0` | `<1s` | Classifies PRs into `tier0_low`, `tier1_standard`, or `tier2_critical` (2 reviewers required, auto-merge disabled) via `.governance/risk-rules.json` | Copy [`workflow.example.yml`](blocks/03-risk-router/workflow.example.yml) |
-| [`04-hybrid-judge-cascade`](blocks/04-hybrid-judge-cascade/) | `$0.0080` -> `$0.0115` | `~8–9s` | Skips `<40`-line trivial diffs, runs `Gemini Helium` (`gemini-helium`) first, escalates to `Claude Sonnet 5.5` (`claude-sonnet-5-5`) on failure or critical risk, enforces Cross-Family Guard, a 5-nit cap, fail-closed policy, and direct Gemini/Anthropic APIs | Copy [`workflow.example.yml`](blocks/04-hybrid-judge-cascade/workflow.example.yml) |
+| [`04-hybrid-judge-cascade`](blocks/04-hybrid-judge-cascade/) | `$0.0080` -> `$0.011–$0.018` | `~3–9s` | Skips `<40`-line trivial diffs, runs `Gemini Helium` (`gemini-helium`) first, escalates to `Claude Sonnet 5.6` (`anthropic/claude-sonnet-5.6` via OpenRouter or Anthropic direct) on failure or critical risk, enforces Cross-Family Guard, a 5-nit cap, and fail-closed policy | Copy [`workflow.example.yml`](blocks/04-hybrid-judge-cascade/workflow.example.yml) |
 
 > **Key terms:** **Cross-family** means the judge runs on a different model provider than the coding agent so a model never grades its own blind spots. **Fail-closed** means any judge timeout, API error, or malformed JSON response exits `1` and blocks the PR rather than letting it pass silently.
 
@@ -110,13 +110,13 @@ Then add the steps you want to your GitHub Actions workflow (or copy the full `w
   run: node .github/scripts/route-pr-risk.mjs --base origin/${{ github.base_ref }} --title "${{ github.event.pull_request.title }}"
 ```
 
-**Block 04 — Hybrid Judge Cascade (`GEMINI_API_KEY` + `ANTHROPIC_API_KEY`)** ([docs](blocks/04-hybrid-judge-cascade/README.md))
+**Block 04 — Hybrid Judge Cascade (`GEMINI_API_KEY` + `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY`)** ([docs](blocks/04-hybrid-judge-cascade/README.md))
 ```yaml
 - name: Hybrid Judge Cascade
   env:
     GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-    ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-  run: node .github/scripts/judge-pr.mjs --base origin/${{ github.base_ref }} --coder-model "${{ vars.CODER_MODEL || 'anthropic/claude-sonnet-5-5' }}"
+    OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+  run: node .github/scripts/judge-pr.mjs --base origin/${{ github.base_ref }} --coder-model "${{ vars.CODER_MODEL || 'anthropic/claude-sonnet-5.6' }}"
 ```
 
 ---
@@ -135,7 +135,7 @@ Roll these gates out without disrupting active feature branches or leaking propr
   ```
 - **Audited emergency bypass (`governance:override`):** For urgent hotfixes or large schema migrations, pass `PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}` to Blocks 01 and 02. Applying the `governance:override` label (configurable via `--override-label`) logs an explicit `AUDIT OVERRIDE` line and exits `0`.
 - **Proprietary diffs & zero data retention:** Blocks 01–03 run locally with zero outbound network calls. For Block 04, set `LITELLM_BASE_URL` and `LITELLM_API_KEY` to route diffs through your own Vertex AI, AWS Bedrock, or Zero Data Retention (ZDR) LiteLLM proxy instead of direct consumer APIs.
-- **Language scope today:** Blocks 01 and 02 target TypeScript and JavaScript diffs (`@ts-*`, `eslint-disable`, JS/TS SQL template literals, and Jest/Vitest/Node test syntax). Blocks 03 and 04 work on any language diff.
+- **Language scope today:** Blocks 01 and 02 support **TypeScript/JavaScript, Python, and Rust** diffs (`@ts-*`, `eslint-disable`, `# type: ignore`, `# noqa`, `# pylint: disable`, broad `#[allow(warnings|clippy::all|unused)]`, raw SQL interpolation in JS/TS/Python/Rust, and Jest/Vitest/Node/pytest/unittest/Rust test syntax). Blocks 03 and 04 work on any language diff (with built-in JS/TS, Python, and Rust manifest/lockfile risk rules).
 
 ---
 
@@ -168,10 +168,21 @@ We evaluated six judge models (including `Gemini Helium` at `LOW` and default th
 | **Gemini Helium (LOW)** (`gemini-helium`) | **4/4** | **`$0.0080`** | `~9s` | **10.4x cheaper** | Level 1 default judge (low-cost mode) |
 | **Gemini Helium (default)** (`gemini-helium`) | **4/4 + 2 extra catches** | **`$0.0161`** | `~8s` | **5.2x cheaper** | Level 1 default judge (default thinking) |
 | Gemini Hydrogen (`gemini-4-hydrogen`) | 4/4 | `$0.0023` | — | 36.5x cheaper | Legacy Level 1 fallback |
-| **Claude Sonnet 5.5** (`claude-sonnet-5-5`) | **4/4** | **`$0.0115`** | — | **7.3x cheaper** | Level 2 senior escalation |
+| **Claude Sonnet 5.5** (`claude-sonnet-5-5`) | **4/4** | **`$0.0115`** | — | **7.3x cheaper** | Previous Level 2 baseline (upgraded to `Claude Sonnet 5.6`) |
 | Gemini Neon | 4/4 | `$0.0184` | — | 4.6x cheaper | Optional Level 2 backup |
 | Gemini Carbon | 4/4 | `$0.0209` | — | 4.0x cheaper | Optional Level 2 backup |
 | Claude Opus 5.5 | 4/4 | `$0.0840` | — | 1.0x baseline | Frontier reference |
+
+### 3. Head-to-Head Model Selection (3-Case Verification)
+
+Before setting `Gemini Helium -> Claude Sonnet 5.6` as the default Block 04 cascade, we tested four candidate judges head-to-head on three verification cases (`better-auth #13493` subtle routing bug, `incident-02` concurrency race, and `incident-03` clean PR false-positive check):
+
+| Judge Model | Score (3 Cases) | Latency | Cost / PR | Clean PR Result |
+|---|---:|---:|---:|---|
+| **Claude Sonnet 5.6** (OpenRouter) | **3/3** (0 FP) | `3.1–3.5s` | `$0.011–$0.018` | PASS |
+| **Gemini Helium (HIGH)** | **3/3** (0 FP) | `11.4–16.8s` | `$0.021–$0.036` | PASS |
+| GPT 6.2 Sol (high) | 2/3 (1 FP) | `6.3–10.5s` | — | False positive (`65/100` FAIL) |
+| Claude Haiku 5.5 (OpenRouter) | 2/3 (1 FP) | `3.1–3.4s` | `$0.0008–$0.0013` | False positive (`35/100` FAIL) |
 
 ---
 

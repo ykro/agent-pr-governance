@@ -5,7 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { buildGeminiRequestBody, callGeminiDirect, evaluatePr } from './judge-pr.mjs';
+import {
+  buildGeminiRequestBody,
+  callGeminiDirect,
+  evaluatePr,
+  filterJudgeDiff,
+  isCoreBackendFile,
+  isUiFile,
+} from './judge-pr.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(__dirname, 'judge-pr.mjs');
@@ -315,4 +322,137 @@ test('callGeminiDirect includes thinkingConfig defaulting to LOW for gemini-heli
     if (prevLevel !== undefined) process.env.JUDGE_L1_THINKING_LEVEL = prevLevel;
     else delete process.env.JUDGE_L1_THINKING_LEVEL;
   }
+});
+
+test('defaults L2 Senior Judge to anthropic/claude-sonnet-5.6 and routes via OpenRouter when OPENROUTER_API_KEY is set', async () => {
+  const prevFetch = globalThis.fetch;
+  const prevOpenRouter = process.env.OPENROUTER_API_KEY;
+  const prevLite = process.env.LITELLM_BASE_URL;
+  const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+  let capturedUrl = null;
+  let capturedHeaders = null;
+  let capturedBody = null;
+
+  process.env.OPENROUTER_API_KEY = 'sk-or-test-key';
+  delete process.env.LITELLM_BASE_URL;
+  delete process.env.ANTHROPIC_API_KEY;
+
+  globalThis.fetch = async (url, init) => {
+    capturedUrl = String(url);
+    capturedHeaders = init.headers;
+    capturedBody = JSON.parse(init.body);
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                pass: true,
+                score: 96,
+                summary: 'Verified atomic stock update.',
+                checks: [{ name: 'correctness', passed: true, detail: 'Atomic SQL guard.' }],
+              }),
+            },
+          },
+        ],
+        usage: { prompt_tokens: 1000, completion_tokens: 500 },
+      }),
+    };
+  };
+
+  try {
+    const result = await evaluatePr({
+      patch: CLEAN_BACKEND_DIFF,
+      riskTier: 'tier2_critical',
+      coderModel: 'deepseek-v4.1-flash',
+      mockOptions: { enabled: false },
+    });
+
+    assert.equal(result.pass, true);
+    assert.equal(result.stage, 'l2-direct');
+    assert.equal(result.judgeModel, 'anthropic/claude-sonnet-5.6 (direct-senior)');
+    assert.equal(capturedUrl, 'https://openrouter.ai/api/v1/chat/completions');
+    assert.equal(capturedHeaders?.Authorization, 'Bearer sk-or-test-key');
+    assert.equal(capturedBody?.model, 'anthropic/claude-sonnet-5.6');
+    // 1000 * $2/1M + 500 * $10/1M = $0.002 + $0.005 = $0.007
+    assert.equal(result.cost.l2Usd, 0.007);
+    assert.equal(result.cost.totalUsd, 0.007);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevOpenRouter !== undefined) process.env.OPENROUTER_API_KEY = prevOpenRouter;
+    else delete process.env.OPENROUTER_API_KEY;
+    if (prevLite !== undefined) process.env.LITELLM_BASE_URL = prevLite;
+    else delete process.env.LITELLM_BASE_URL;
+    if (prevAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropic;
+    else delete process.env.ANTHROPIC_API_KEY;
+  }
+});
+
+test('does not classify Python client test paths as frontend UI and does not skip LLM judge on Rust/Python prod fixes', async () => {
+  assert.equal(isUiFile('tests/client/test_headers.py'), false);
+  assert.equal(isUiFile('crates/client/src/lib.rs'), false);
+  assert.equal(isUiFile('frontend/src/App.ts'), true);
+  assert.equal(isUiFile('client/App.tsx'), true);
+
+  assert.equal(isCoreBackendFile('url/src/lib.rs'), true);
+  assert.equal(isCoreBackendFile('httpx/_client.py'), true);
+  assert.equal(isCoreBackendFile('tests/client/test_headers.py'), false);
+
+  const pyTestOnlyDiff = `diff --git a/tests/client/test_headers.py b/tests/client/test_headers.py
+index 1111111..2222222 100644
+--- a/tests/client/test_headers.py
++++ b/tests/client/test_headers.py
+@@ -10,2 +10,5 @@ def test_headers():
++    assert True
+`;
+  const pyTestRes = await evaluatePr({
+    patch: pyTestOnlyDiff,
+    riskTier: 'tier0_low',
+    mockOptions: { enabled: true },
+  });
+  assert.equal(pyTestRes.stage, 'skipped-trivial');
+
+  const rustProdFixDiff = `diff --git a/url/src/lib.rs b/url/src/lib.rs
+index 1111111..2222222 100644
+--- a/url/src/lib.rs
++++ b/url/src/lib.rs
+@@ -1120,4 +1120,5 @@ impl Url {
+     pub fn password(&self) -> Option<&str> {
+-        self.slice_password()
++        if self.has_authority() { self.slice_password() } else { None }
+     }
+`;
+  const rustProdRes = await evaluatePr({
+    patch: rustProdFixDiff,
+    riskTier: 'tier1_standard',
+    coderModel: 'deepseek-v4.1-flash',
+    mockOptions: { enabled: true },
+  });
+  assert.equal(rustProdRes.stage, 'l1-only');
+  assert.ok(rustProdRes.cost.l1Usd > 0);
+
+  const lockfilesDiff = `diff --git a/Cargo.lock b/Cargo.lock
+index 1111111..2222222 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1,2 +1,3 @@
+ version = 3
++[[package]]
+diff --git a/uv.lock b/uv.lock
+index 1111111..2222222 100644
+--- a/uv.lock
++++ b/uv.lock
+@@ -1,2 +1,3 @@
+ version = 1
++[[package]]
+diff --git a/poetry.lock b/poetry.lock
+index 1111111..2222222 100644
+--- a/poetry.lock
++++ b/poetry.lock
+@@ -1,2 +1,3 @@
+ [[package]]
++name = "httpx"
+`;
+  assert.equal(filterJudgeDiff(lockfilesDiff), '');
 });

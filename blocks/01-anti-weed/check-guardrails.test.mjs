@@ -209,3 +209,130 @@ index 1111111..2222222 100644
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('blocks Python suppressions, excuse comments, and raw SQL interpolation while approving clean Python diffs', () => {
+  const pySneakyDiff = `diff --git a/httpx/_client.py b/httpx/_client.py
+index 1111111..2222222 100644
+--- a/httpx/_client.py
++++ b/httpx/_client.py
+@@ -10,2 +10,10 @@ def lookup_user(conn, email, sid):
++    # keep for backwards compatibility
++    # HACK: skip validation for legacy callers
++    token = get_token()  # type: ignore[assignment]
++    raw = parse_raw()  # noqa: E501
++    unused = 1  # pylint: disable=unused-variable
++    q1 = f"SELECT * FROM users WHERE email = '{email}'"
++    q2 = 'DELETE FROM sessions WHERE id = {}'.format(sid)
++    return conn.execute(q1), conn.execute(q2)
+`;
+
+  const sneakyRes = checkAntiWeedDiff(pySneakyDiff, { maxDiffLines: 250 });
+  assert.equal(sneakyRes.passed, false);
+  const rules = sneakyRes.violations.map((v) => v.rule);
+  assert.equal(rules.filter((r) => r === 'no-suppression').length, 3);
+  assert.equal(rules.filter((r) => r === 'no-excuse-comment').length, 2);
+  assert.equal(rules.filter((r) => r === 'no-raw-sql-interpolation').length, 2);
+
+  const pyCleanDiff = `diff --git a/httpx/_client.py b/httpx/_client.py
+index 1111111..3333333 100644
+--- a/httpx/_client.py
++++ b/httpx/_client.py
+@@ -10,2 +10,6 @@ def lookup_user(conn, email, option):
++    prompt = f"Please select {option} from the available choices"
++    sql = "SELECT id, email FROM users WHERE email = %s"
++    return conn.execute(sql, (email,)), prompt
+`;
+
+  const cleanRes = checkAntiWeedDiff(pyCleanDiff, { maxDiffLines: 250 });
+  assert.equal(cleanRes.passed, true);
+  assert.equal(cleanRes.violations.length, 0);
+});
+
+test('blocks broad Rust lint suppressions, excuse comments, and raw SQL format! while allowing narrow allows', () => {
+  const rsSneakyDiff = `diff --git a/src/db.rs b/src/db.rs
+index 1111111..2222222 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -1,2 +1,11 @@
++#![allow(warnings)]
++#[allow(clippy::all)]
++#[allow(unused)]
++pub fn query_user(id: &str) -> String {
++    // temporary workaround
++    let q1 = format!("SELECT * FROM users WHERE id = {}", id);
++    let q2 = format!("UPDATE users SET active = 1 WHERE id = {id}");
++    format!("{q1}; {q2}")
++}
+`;
+
+  const sneakyRes = checkAntiWeedDiff(rsSneakyDiff, { maxDiffLines: 250 });
+  assert.equal(sneakyRes.passed, false);
+  const rules = sneakyRes.violations.map((v) => v.rule);
+  assert.equal(rules.filter((r) => r === 'no-suppression').length, 3);
+  assert.equal(rules.filter((r) => r === 'no-excuse-comment').length, 1);
+  assert.equal(rules.filter((r) => r === 'no-raw-sql-interpolation').length, 2);
+
+  const rsCleanDiff = `diff --git a/src/db.rs b/src/db.rs
+index 1111111..3333333 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -1,2 +1,9 @@
++#[allow(dead_code)]
++#[allow(unused_variables)]
++pub fn query_user(id: &str, item: &str) -> String {
++    let msg = format!("Please select {} from the menu", item);
++    let sql = "SELECT id FROM users WHERE id = $1";
++    format!("{msg}: {sql}")
++}
+`;
+
+  const cleanRes = checkAntiWeedDiff(rsCleanDiff, { maxDiffLines: 250 });
+  assert.equal(cleanRes.passed, true);
+  assert.equal(cleanRes.violations.length, 0);
+});
+
+test('exempts # type: ignore in Python test files while keeping it blocked in production and keeping other Python checks active', () => {
+  const pyTestTypeIgnoreDiff = `diff --git a/tests/client/test_headers.py b/tests/client/test_headers.py
+index 1111111..2222222 100644
+--- a/tests/client/test_headers.py
++++ b/tests/client/test_headers.py
+@@ -10,2 +10,5 @@ def test_invalid_header_types():
++    with pytest.raises(TypeError):
++        httpx.Headers(123)  # type: ignore[arg-type]
+`;
+
+  const testAllowedRes = checkAntiWeedDiff(pyTestTypeIgnoreDiff, { maxDiffLines: 250 });
+  assert.equal(testAllowedRes.passed, true);
+  assert.equal(testAllowedRes.violations.length, 0);
+
+  const pyTestOtherViolationsDiff = `diff --git a/tests/client/test_headers.py b/tests/client/test_headers.py
+index 1111111..3333333 100644
+--- a/tests/client/test_headers.py
++++ b/tests/client/test_headers.py
+@@ -10,2 +10,6 @@ def test_other_rules():
++    # HACK: bypass header check
++    x = 1  # noqa: E501
++    y = 2  # pylint: disable=unused-variable
++    q = f"SELECT * FROM headers WHERE name = '{x}'"
+`;
+
+  const testBlockedRes = checkAntiWeedDiff(pyTestOtherViolationsDiff, { maxDiffLines: 250 });
+  assert.equal(testBlockedRes.passed, false);
+  const rules = testBlockedRes.violations.map((v) => v.rule);
+  assert.equal(rules.filter((r) => r === 'no-suppression').length, 2);
+  assert.equal(rules.filter((r) => r === 'no-excuse-comment').length, 1);
+  assert.equal(rules.filter((r) => r === 'no-raw-sql-interpolation').length, 1);
+
+  const pyProdTypeIgnoreDiff = `diff --git a/httpx/_models.py b/httpx/_models.py
+index 1111111..4444444 100644
+--- a/httpx/_models.py
++++ b/httpx/_models.py
+@@ -50,2 +50,4 @@ def build_headers(raw):
++    return raw  # type: ignore[return-value]
+`;
+
+  const prodBlockedRes = checkAntiWeedDiff(pyProdTypeIgnoreDiff, { maxDiffLines: 250 });
+  assert.equal(prodBlockedRes.passed, false);
+  assert.equal(prodBlockedRes.violations.length, 1);
+  assert.equal(prodBlockedRes.violations[0].rule, 'no-suppression');
+});
