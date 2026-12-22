@@ -4,11 +4,14 @@
   "description": "Four drop-in CI governance blocks that filter, scope, and evaluate AI-generated pull requests before a senior engineer spends a minute reviewing them.",
   "type": "module",
   "license": "MIT",
+  "bin": {
+    "agent-pr-gov": "./bin/agent-pr-gov.mjs"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
   "scripts": {
-    "test": "node --test blocks/*/*.test.mjs",
+    "test": "node --test blocks/*/*.test.mjs bin/*.test.mjs",
     "demo": "node scripts/demo-break.mjs"
   },
   "keywords": [

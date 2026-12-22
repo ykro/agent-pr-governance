@@ -18,10 +18,26 @@ inputs:
     description: 'Set to "true" for Week-1 shadow mode (prints violations and summaries while exiting 0).'
     required: false
     default: 'false'
-  enable-judge:
-    description: 'Set to "true" to run Block 04 (Hybrid Judge Cascade) after deterministic Blocks 01-03.'
+  skip-deterministic:
+    description: 'Set to "true" to skip Blocks 01-03 when a prior job already ran deterministic gates.'
     required: false
     default: 'false'
+  risk-tier:
+    description: 'Optional pre-computed risk tier (tier0_low, tier1_standard, or tier2_critical) passed into Block 04 when skip-deterministic is "true".'
+    required: false
+    default: ''
+  enable-judge:
+    description: 'Set to "true" to run Block 04 (Hybrid Judge Cascade).'
+    required: false
+    default: 'false'
+  post-comment:
+    description: 'Set to "true" to post or update a sticky PR comment when enable-judge is "true" on same-repo pull requests.'
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token with pull-requests:write permission used for posting or updating the sticky Block 04 PR comment.'
+    required: false
+    default: ${{ github.token }}
   coder-model:
     description: 'Coding agent model identifier for Cross-Family Guard checks.'
     required: false
@@ -42,7 +58,7 @@ inputs:
 outputs:
   risk_tier:
     description: 'Classified risk tier from Block 03 (tier0_low, tier1_standard, or tier2_critical).'
-    value: ${{ steps.risk-router.outputs.risk_tier }}
+    value: ${{ steps.risk-router.outputs.risk_tier || inputs.risk-tier }}
   risk_label:
     description: 'Recommended risk label from Block 03 (e.g., risk:tier2_critical).'
     value: ${{ steps.risk-router.outputs.risk_label }}
@@ -54,7 +70,7 @@ runs:
   using: 'composite'
   steps:
     - name: Setup Node.js 22
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
       with:
         node-version: '22'
 
@@ -73,6 +89,7 @@ runs:
         echo "base_ref=$TARGET_BASE" >> "$GITHUB_OUTPUT"
 
     - name: Block 01 · Anti-Weed Guardrails ($0)
+      if: inputs.skip-deterministic != 'true'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -85,6 +102,7 @@ runs:
           --max-diff-lines 250
 
     - name: Block 02 · Untouchable Tests ($0)
+      if: inputs.skip-deterministic != 'true'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -104,6 +122,7 @@ runs:
 
     - name: Block 03 · PR Risk Router ($0)
       id: risk-router
+      if: inputs.skip-deterministic != 'true'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -115,12 +134,13 @@ runs:
           --title "$PR_TITLE"
 
     - name: Block 04 · Hybrid Judge Cascade
+      id: hybrid-judge
       if: inputs.enable-judge == 'true'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
         BASE_REF: ${{ steps.resolve-base.outputs.base_ref }}
-        RISK_TIER: ${{ steps.risk-router.outputs.risk_tier }}
+        RISK_TIER: ${{ steps.risk-router.outputs.risk_tier || inputs.risk-tier }}
         PR_SPEC: ${{ inputs.pr-title }}
         PR_LABELS: ${{ inputs.pr-labels }}
         WARN_ONLY: ${{ inputs.warn-only }}
@@ -132,7 +152,125 @@ runs:
         if [ -n "$INPUT_LITELLM_BASE_URL" ]; then
           export LITELLM_BASE_URL="$INPUT_LITELLM_BASE_URL"
         fi
+        RESULT_PATH="${RUNNER_TEMP:-/tmp}/agent-pr-governance-judge.json"
+        set +e
         node "$ACTION_PATH/blocks/04-hybrid-judge-cascade/judge-pr.mjs" \
           --base "$BASE_REF" \
           --risk-tier "$RISK_TIER" \
-          --coder-model "$CODER_MODEL"
+          --coder-model "$CODER_MODEL" \
+          --json > "$RESULT_PATH"
+        EXIT_CODE=$?
+        set -e
+        if [ -s "$RESULT_PATH" ]; then
+          cat "$RESULT_PATH"
+        fi
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+        echo "result_path=$RESULT_PATH" >> "$GITHUB_OUTPUT"
+
+    - name: Post or Update Sticky PR Comment
+      if: >-
+        always()
+        && inputs.enable-judge == 'true'
+        && inputs.post-comment == 'true'
+        && github.event_name == 'pull_request'
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && steps.hybrid-judge.outputs.result_path != ''
+      uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      env:
+        JUDGE_RESULT_PATH: ${{ steps.hybrid-judge.outputs.result_path }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('node:fs');
+          const marker = '<!-- agent-pr-governance:hybrid-judge -->';
+          const resultPath = process.env.JUDGE_RESULT_PATH;
+          const raw = resultPath && fs.existsSync(resultPath)
+            ? fs.readFileSync(resultPath, 'utf8').trim()
+            : '';
+          if (!raw) {
+            core.warning('Judge result JSON is empty; skipping sticky PR comment.');
+            return;
+          }
+          let result;
+          try {
+            result = JSON.parse(raw);
+          } catch (err) {
+            core.warning(`Failed to parse judge result JSON: ${err.message}`);
+            return;
+          }
+          const sanitize = (text) =>
+            String(text ?? '')
+              .replace(/<[^>]*>/g, '')
+              .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+              .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+              .replace(/(^|[\s([{-])@([a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)/g, '$1$2')
+              .trim();
+          const status = result.pass
+            ? 'PASS'
+            : result.overridden
+              ? 'OVERRIDDEN'
+              : result.warnOnly
+                ? 'WARN-ONLY'
+                : 'FAIL';
+          const totalUsd = Number(result?.cost?.totalUsd ?? 0).toFixed(6);
+          const l1Usd = Number(result?.cost?.l1Usd ?? 0).toFixed(6);
+          const l2Usd = Number(result?.cost?.l2Usd ?? 0).toFixed(6);
+          const lines = [
+            marker,
+            `### Hybrid Judge Cascade: ${status} (${result.score}/100)`,
+            '',
+            `- **Model path**: \`${sanitize(result.judgeModel)}\` (\`${sanitize(result.stage)}\`)`,
+            `- **Cost**: \`$${totalUsd}\` (L1: \`$${l1Usd}\`, L2: \`$${l2Usd}\`)`,
+            `- **Cross-Family Guard**: \`${result?.crossFamily?.compliant ? 'COMPLIANT' : 'WARNING'}\``,
+            `- **Summary**: ${sanitize(result.summary)}`,
+          ];
+          if (result.overridden) {
+            lines.push(`- **Audited override**: \`${sanitize(result.overrideLabel)}\``);
+          }
+          if (result.diffTruncated) {
+            lines.push('- **Truncation**: Diff exceeded 12,000 chars; Senior Judge escalation enforced.');
+          }
+          if (result?.crossFamily?.warning) {
+            lines.push(`- **Warning**: ${sanitize(result.crossFamily.warning)}`);
+          }
+          if (Array.isArray(result.checks) && result.checks.length > 0) {
+            lines.push('', '#### Findings (max 5)', '');
+            for (const c of result.checks) {
+              lines.push(`- [${c.passed ? 'PASS' : 'FAIL'}] **${sanitize(c.name)}**: ${sanitize(c.detail)}`);
+            }
+          }
+          const body = lines.join('\n');
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+          } catch (err) {
+            core.warning(
+              `Could not post sticky PR comment (${err.message}). Grant "pull-requests: write" permission or set post-comment: "false".`
+            );
+          }
+
+    - name: Enforce Block 04 Verdict
+      if: inputs.enable-judge == 'true' && steps.hybrid-judge.outputs.exit_code != '0'
+      shell: bash
+      env:
+        JUDGE_EXIT_CODE: ${{ steps.hybrid-judge.outputs.exit_code }}
+      run: exit "${JUDGE_EXIT_CODE:-1}"

@@ -57,10 +57,19 @@ Senior engineer time spent reading this PR: 0 minutes.
 --------------------------------------------------------------------
 ```
 
-Run the automated test suite across all four blocks:
+Run the automated test suite across all four blocks and the local CLI:
 
 ```bash
 npm test
+```
+
+### Zero-Config Local Pre-Push Check (`$0`, `<5ms`)
+
+Developers and coding agents (Copilot, Claude Code, Cursor, Codex) can run Blocks 01–03 locally against their current branch or staged diff before pushing to CI:
+
+```bash
+npx --yes github:ykro/agent-pr-governance check
+# Options: --base origin/main | --staged | --bugfix | --warn-only | --json
 ```
 
 ---
@@ -273,7 +282,7 @@ Scripts catch mechanical shortcuts; written contracts prevent architectural drif
 
 ## AI SDLC Advisory
 
-Need these guardrails calibrated to your private repositories before rolling them out org-wide? Adrián Catalán and Ceci Castillo run 2-week fixed-scope blind historical audits directly inside your VPC using your own Vertex AI or AWS Bedrock endpoints. Open an issue or reach out via the repository profile to scope an audit.
+Need these guardrails calibrated to your private repositories before rolling them out org-wide? Adrián Catalán and Ceci Castillo run 2-week fixed-scope blind historical audits directly inside your VPC using your own Vertex AI or AWS Bedrock endpoints. See an anonymized 1-page sample of what your engineering leadership receives at the end of Week 2 in [`examples/audit-deliverable-sample.md`](examples/audit-deliverable-sample.md), or open an issue to scope an audit.
 
 ## License
 

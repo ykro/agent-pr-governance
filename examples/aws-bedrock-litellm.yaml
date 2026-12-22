@@ -16,7 +16,10 @@
 #   litellm --config examples/aws-bedrock-litellm.yaml --port 4000
 
 model_list:
-  # Level 1 Fast Judge -> Amazon Bedrock Ergo (100% AWS-native option)
+  # Level 1 Fast Judge -> Amazon Bedrock Ergo (100% AWS-native L1 alternative to gemini-helium)
+  # Note: `bedrock/amazon.ergo-1.0` was not benchmarked in the N=40 dataset. Teams wanting
+  # exact benchmark parity should route L1 to Vertex AI (`vertex_ai/gemini-helium`) and L2
+  # to Amazon Bedrock (`bedrock/anthropic.claude-sonnet-5-6-v1:0`).
   # Pass `l1-model: amazon-ergo-1.0` in action.yml or keep `gemini-helium` mapped below.
   - model_name: amazon-ergo-1.0
     litellm_params:
