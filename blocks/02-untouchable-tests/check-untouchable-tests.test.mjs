@@ -174,6 +174,73 @@ test('CLI exits 1 on sneaky test diff and 0 on clean regression test diff', () =
   }
 });
 
+test('supports --warn-only, .governance/config.json ignorePaths, and audited override label', () => {
+  const fixtureTestDiff = `diff --git a/tests/fixtures/users.test.ts b/tests/fixtures/users.test.ts
+index 1111111..2222222 100644
+--- a/tests/fixtures/users.test.ts
++++ b/tests/fixtures/users.test.ts
+@@ -1,4 +1,4 @@
+-  const fixture = { role: 'user' };
++  const fixture = { role: 'admin' };
+`;
+
+  const directIgnored = checkUntouchableTests(fixtureTestDiff, {
+    isBugfix: true,
+    ignorePaths: ['fixtures/'],
+  });
+  assert.equal(directIgnored.passed, true);
+  assert.deepEqual(directIgnored.ignoredFiles, ['tests/fixtures/users.test.ts']);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'untouchable-rollout-'));
+  const sneakyPath = path.join(tmpDir, 'sneaky.diff');
+  const fixturePath = path.join(tmpDir, 'fixture.diff');
+  const configPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(sneakyPath, SNEAKY_TEST_DIFF, 'utf8');
+  fs.writeFileSync(fixturePath, fixtureTestDiff, 'utf8');
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ ignorePaths: ['fixtures/', '*.generated.*'] }),
+    'utf8'
+  );
+
+  try {
+    // 1. --warn-only exits 0 while still reporting violations
+    const warnOut = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', sneakyPath, '--bugfix', '--warn-only', '--json'],
+      { encoding: 'utf8' }
+    );
+    const warnParsed = JSON.parse(warnOut);
+    assert.equal(warnParsed.passed, false);
+    assert.equal(warnParsed.warnOnly, true);
+    assert.ok(warnParsed.violations.length >= 3);
+
+    // 2. --config ignorePaths skips matching test fixtures
+    const cfgOut = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', fixturePath, '--bugfix', '--config', configPath, '--json'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(JSON.parse(cfgOut).passed, true);
+
+    // 3. Audited override via PR_LABELS exits 0
+    const overrideJson = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', sneakyPath, '--bugfix', '--override-label', 'governance:override', '--json'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, PR_LABELS: 'hotfix, governance:override' },
+      }
+    );
+    const overrideParsed = JSON.parse(overrideJson);
+    assert.equal(overrideParsed.passed, false);
+    assert.equal(overrideParsed.overridden, true);
+    assert.equal(overrideParsed.overrideLabel, 'governance:override');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 function SNEAKY_DIFF_WRAPPER(diff) {
   return diff;
 }

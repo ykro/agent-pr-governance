@@ -286,7 +286,35 @@ async function callLiteLLM(model, userPrompt) {
   return { model, content, inputTokens, outputTokens, costUsd };
 }
 
-async function callGeminiDirect(model, userPrompt) {
+export function buildGeminiRequestBody(model, userPrompt, env = process.env) {
+  const rawThinking = env.JUDGE_L1_THINKING_LEVEL;
+  let thinkingLevel = '';
+  if (rawThinking !== undefined) {
+    const trimmed = rawThinking.trim();
+    if (trimmed && trimmed.toLowerCase() !== 'default' && trimmed.toLowerCase() !== 'none') {
+      thinkingLevel = trimmed.toUpperCase();
+    }
+  } else if (model.toLowerCase().includes('helium')) {
+    thinkingLevel = 'LOW';
+  }
+
+  const generationConfig = {
+    temperature: 0,
+    maxOutputTokens: 2048,
+    responseMimeType: 'application/json',
+  };
+  if (thinkingLevel) {
+    generationConfig.thinkingConfig = { thinkingLevel };
+  }
+
+  return {
+    systemInstruction: { parts: [{ text: JUDGE_SYSTEM_PROMPT }] },
+    contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+    generationConfig,
+  };
+}
+
+export async function callGeminiDirect(model, userPrompt) {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not set');
@@ -298,15 +326,7 @@ async function callGeminiDirect(model, userPrompt) {
       'Content-Type': 'application/json',
       'x-goog-api-key': apiKey,
     },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: JUDGE_SYSTEM_PROMPT }] },
-      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-      generationConfig: {
-        temperature: 0,
-        maxOutputTokens: 2048,
-        responseMimeType: 'application/json',
-      },
-    }),
+    body: JSON.stringify(buildGeminiRequestBody(model, userPrompt)),
     signal: AbortSignal.timeout(45_000),
   });
   if (!res.ok) {
@@ -343,7 +363,6 @@ async function callAnthropicDirect(model, userPrompt) {
     body: JSON.stringify({
       model,
       max_tokens: 2048,
-      temperature: 0,
       system: JUDGE_SYSTEM_PROMPT,
       messages: [{ role: 'user', content: userPrompt }],
     }),
@@ -756,9 +775,11 @@ async function main() {
     );
     console.log(`Summary: ${result.summary}`);
     if (result.diffTruncated) {
-    lines.push(`- Truncation: \`true\` (diff exceeded ${MAX_DIFF_CHARS} chars; Senior Judge escalation enforced)`);
-  }
-  if (result.crossFamily.warning) {
+      console.warn(
+        `Truncation: diff exceeded ${MAX_DIFF_CHARS} chars; Senior Judge escalation enforced.`
+      );
+    }
+    if (result.crossFamily.warning) {
       console.warn(result.crossFamily.warning);
     }
     for (const c of result.checks) {

@@ -23,21 +23,112 @@ const IMPORT_END_PATTERN =
 
 const TEST_BLOCK_PATTERN = /\b(it|test|describe)\s*\(/;
 
+const DEFAULT_CONFIG_PATH = '.governance/config.json';
+const DEFAULT_OVERRIDE_LABEL = 'governance:override';
+
+/**
+ * Matches a file path against glob or substring ignore patterns
+ * (for example: "migrations/", "*.generated.*", "fixtures/").
+ * @param {string} filePath
+ * @param {string[]} ignorePaths
+ */
+export function matchesIgnorePath(filePath, ignorePaths = []) {
+  if (!Array.isArray(ignorePaths) || ignorePaths.length === 0) return false;
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const baseName = path.posix.basename(normalized);
+
+  for (const raw of ignorePaths) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const pattern = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (/[*?]/.test(pattern)) {
+      const regexStr = pattern
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*\//g, '__GLOBSTAR_SLASH__')
+        .replace(/\*\*/g, '__GLOBSTAR__')
+        .replace(/\*/g, '[^/]*')
+        .replace(/\?/g, '[^/]')
+        .replace(/__GLOBSTAR_SLASH__/g, '(?:.+/)?')
+        .replace(/__GLOBSTAR__/g, '.*');
+      const regex = new RegExp(`^${regexStr}$`, 'i');
+      if (regex.test(normalized) || (!pattern.includes('/') && regex.test(baseName))) {
+        return true;
+      }
+    } else if (normalized.toLowerCase().includes(pattern.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Loads optional .governance/config.json (or explicit --config path).
+ * @param {string | null} [configPath]
+ */
+export function loadGovernanceConfig(configPath = null) {
+  const isExplicit = Boolean(configPath);
+  const resolved = path.resolve(configPath || DEFAULT_CONFIG_PATH);
+  if (!fs.existsSync(resolved)) {
+    if (isExplicit) {
+      throw new Error(`Governance config not found: ${resolved}`);
+    }
+    return { ignorePaths: [], configSource: null };
+  }
+  const raw = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  return {
+    ignorePaths: Array.isArray(raw.ignorePaths)
+      ? raw.ignorePaths.filter((p) => typeof p === 'string' && p.trim().length > 0)
+      : [],
+    configSource: configPath || DEFAULT_CONFIG_PATH,
+  };
+}
+
+/**
+ * Checks whether PR_LABELS contains the configured audited override label.
+ * Accepts comma/newline-separated strings or a JSON array of label names.
+ * @param {string} prLabelsRaw
+ * @param {string} overrideLabel
+ */
+export function hasOverrideLabel(prLabelsRaw, overrideLabel = DEFAULT_OVERRIDE_LABEL) {
+  if (!prLabelsRaw || !overrideLabel) return false;
+  const target = overrideLabel.trim().toLowerCase();
+  if (!target) return false;
+
+  let labels = [];
+  const trimmed = prLabelsRaw.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        labels = parsed.map((item) => (typeof item === 'string' ? item : item?.name ?? ''));
+      }
+    } catch {
+      labels = trimmed.split(/[,\n]/);
+    }
+  } else {
+    labels = trimmed.split(/[,\n]/);
+  }
+
+  return labels.some((label) => label.trim().toLowerCase() === target);
+}
+
 /**
  * Enforces Untouchable Tests rules on a unified git diff.
  * @param {string} patch
- * @param {{ isBugfix?: boolean }} [options]
+ * @param {{ isBugfix?: boolean, ignorePaths?: string[] }} [options]
  */
 export function checkUntouchableTests(patch, options = {}) {
   const isBugfix = Boolean(options.isBugfix);
+  const ignorePaths = Array.isArray(options.ignorePaths) ? options.ignorePaths : [];
   const violations = [];
   const testFilesTouched = [];
+  const ignoredFiles = [];
 
   if (!patch || !patch.trim()) {
     return {
       passed: true,
       isBugfix,
       testFilesTouched: [],
+      ignoredFiles: [],
       violations: [],
     };
   }
@@ -51,6 +142,11 @@ export function checkUntouchableTests(patch, options = {}) {
     const filePath = match?.[2] ?? match?.[1] ?? '(unknown)';
 
     if (!TEST_FILE_PATTERN.test(filePath)) {
+      continue;
+    }
+
+    if (matchesIgnorePath(filePath, ignorePaths)) {
+      ignoredFiles.push(filePath);
       continue;
     }
 
@@ -202,6 +298,7 @@ export function checkUntouchableTests(patch, options = {}) {
     passed: violations.length === 0,
     isBugfix,
     testFilesTouched,
+    ignoredFiles,
     violations,
   };
 }
@@ -210,7 +307,11 @@ function parseArgs(argv) {
   const args = {
     base: process.env.BASE_REF || 'origin/main',
     diffFile: null,
+    config: process.env.GOVERNANCE_CONFIG_PATH || null,
     bugfix: process.env.PR_IS_BUGFIX === 'true',
+    warnOnly: process.env.WARN_ONLY === 'true',
+    overrideLabel: process.env.GOVERNANCE_OVERRIDE_LABEL || DEFAULT_OVERRIDE_LABEL,
+    prLabels: process.env.PR_LABELS || '',
     json: false,
   };
 
@@ -220,8 +321,14 @@ function parseArgs(argv) {
       args.base = argv[++i];
     } else if (token === '--diff-file' && argv[i + 1]) {
       args.diffFile = argv[++i];
+    } else if (token === '--config' && argv[i + 1]) {
+      args.config = argv[++i];
     } else if (token === '--bugfix') {
       args.bugfix = true;
+    } else if (token === '--warn-only') {
+      args.warnOnly = true;
+    } else if (token === '--override-label' && argv[i + 1]) {
+      args.overrideLabel = argv[++i];
     } else if (token === '--json') {
       args.json = true;
     }
@@ -248,7 +355,13 @@ function readDiff(args) {
 }
 
 function formatSummaryMarkdown(result) {
-  const status = result.passed ? 'PASS' : 'FAIL';
+  const status = result.passed
+    ? 'PASS'
+    : result.overridden
+      ? 'OVERRIDDEN'
+      : result.warnOnly
+        ? 'WARN-ONLY'
+        : 'FAIL';
   const lines = [
     `### Untouchable Tests: ${status}`,
     '',
@@ -256,6 +369,12 @@ function formatSummaryMarkdown(result) {
     `- Test files touched: \`${result.testFilesTouched.length}\``,
     `- Violations: \`${result.violations.length}\``,
   ];
+  if (result.overridden) {
+    lines.push(`- Audited override: \`${result.overrideLabel}\``);
+  }
+  if (result.warnOnly && !result.passed) {
+    lines.push('- Rollout mode: `--warn-only` (exit 0)');
+  }
 
   if (result.violations.length > 0) {
     lines.push('', '| File | Rule | Detail |', '|---|---|---|');
@@ -269,8 +388,19 @@ function formatSummaryMarkdown(result) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  const config = loadGovernanceConfig(args.config);
   const patch = readDiff(args);
-  const result = checkUntouchableTests(patch, { isBugfix: args.bugfix });
+  const rawResult = checkUntouchableTests(patch, {
+    isBugfix: args.bugfix,
+    ignorePaths: config.ignorePaths,
+  });
+  const overridden = !rawResult.passed && hasOverrideLabel(args.prLabels, args.overrideLabel);
+  const result = {
+    ...rawResult,
+    warnOnly: args.warnOnly,
+    overridden,
+    overrideLabel: overridden ? args.overrideLabel : null,
+  };
 
   if (process.env.GITHUB_STEP_SUMMARY) {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatSummaryMarkdown(result), 'utf8');
@@ -283,15 +413,32 @@ function main() {
       `Untouchable Tests PASSED (${result.testFilesTouched.length} test file(s) checked, mode=${result.isBugfix ? 'bugfix' : 'standard'}).`
     );
   } else {
+    const headerPrefix = result.overridden
+      ? 'Untouchable Tests OVERRIDDEN'
+      : result.warnOnly
+        ? 'Untouchable Tests WARN-ONLY'
+        : 'Untouchable Tests FAILED';
     console.error(
-      `Untouchable Tests FAILED (${result.violations.length} violation(s) across ${result.testFilesTouched.length} test file(s)):`
+      `${headerPrefix} (${result.violations.length} violation(s) across ${result.testFilesTouched.length} test file(s)):`
     );
     for (const v of result.violations) {
       console.error(`- ${v.file} [${v.rule}] ${v.message}: ${v.snippet}`);
     }
+    if (result.overridden) {
+      console.warn(
+        `AUDIT OVERRIDE: Bypassing ${result.violations.length} Untouchable Tests violation(s) due to label "${result.overrideLabel}".`
+      );
+    } else if (result.warnOnly) {
+      console.warn(
+        `WARN-ONLY: Exited 0 despite ${result.violations.length} Untouchable Tests violation(s).`
+      );
+    }
   }
 
-  process.exit(result.passed ? 0 : 1);
+  if (result.passed || result.overridden || result.warnOnly) {
+    process.exit(0);
+  }
+  process.exit(1);
 }
 
 const isMain =

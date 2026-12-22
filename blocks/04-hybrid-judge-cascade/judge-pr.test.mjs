@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { evaluatePr } from './judge-pr.mjs';
+import { buildGeminiRequestBody, callGeminiDirect, evaluatePr } from './judge-pr.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(__dirname, 'judge-pr.mjs');
@@ -233,5 +233,86 @@ test('CLI exits 1 on sneaky diff and 0 on clean diff in --mock mode', () => {
     assert.equal(parsed.pass, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI handles >12,000-character diff in human output mode without crashing', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hybrid-judge-large-'));
+  const largePath = path.join(tmpDir, 'large.diff');
+  const longLine = `+  const payload = "${'x'.repeat(13_000)}";`;
+  const largeDiff = `diff --git a/src/modules/orders/service.ts b/src/modules/orders/service.ts
+index 1111111..2222222 100644
+--- a/src/modules/orders/service.ts
++++ b/src/modules/orders/service.ts
+@@ -1,2 +1,3 @@
+ export function getPayload() {
+${longLine}
+ }
+`;
+  fs.writeFileSync(largePath, largeDiff, 'utf8');
+
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', largePath, '--mock'],
+      { encoding: 'utf8' }
+    );
+    assert.match(out, /Hybrid Judge PASS/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('callGeminiDirect includes thinkingConfig defaulting to LOW for gemini-helium and respects JUDGE_L1_THINKING_LEVEL', async () => {
+  const defaultBody = buildGeminiRequestBody('gemini-helium', 'diff prompt', {});
+  assert.deepEqual(defaultBody.generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
+
+  const customBody = buildGeminiRequestBody('gemini-helium', 'diff prompt', {
+    JUDGE_L1_THINKING_LEVEL: 'HIGH',
+  });
+  assert.deepEqual(customBody.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' });
+
+  const prevFetch = globalThis.fetch;
+  const prevKey = process.env.GEMINI_API_KEY;
+  const prevLevel = process.env.JUDGE_L1_THINKING_LEVEL;
+  let capturedBody = null;
+
+  process.env.GEMINI_API_KEY = 'test-key';
+  delete process.env.JUDGE_L1_THINKING_LEVEL;
+  globalThis.fetch = async (_url, init) => {
+    capturedBody = JSON.parse(init.body);
+    return {
+      ok: true,
+      json: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    pass: true,
+                    score: 95,
+                    summary: 'Looks good.',
+                    checks: [],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+        usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 40, thoughtsTokenCount: 10 },
+      }),
+    };
+  };
+
+  try {
+    await callGeminiDirect('gemini-helium', 'test diff');
+    assert.deepEqual(capturedBody?.generationConfig?.thinkingConfig, { thinkingLevel: 'LOW' });
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
+    else delete process.env.GEMINI_API_KEY;
+    if (prevLevel !== undefined) process.env.JUDGE_L1_THINKING_LEVEL = prevLevel;
+    else delete process.env.JUDGE_L1_THINKING_LEVEL;
   }
 });

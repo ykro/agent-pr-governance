@@ -25,19 +25,113 @@ const SQL_STATEMENT_RE =
 const RAW_SQL_LINE_RE =
   /\b(?:SELECT\b[^`]*?\bFROM\b|UPDATE\b[^`]*?\bSET\b|DELETE\s+FROM\b|INSERT\s+INTO\b|ORDER\s+BY\b|WHERE\b)[^`]*?\$\{|\b(?:SELECT\b[^`]*?\$\{[^`]*?\bFROM\b|UPDATE\b[^`]*?\$\{[^`]*?\bSET\b)/;
 
+const DEFAULT_CONFIG_PATH = '.governance/config.json';
+const DEFAULT_OVERRIDE_LABEL = 'governance:override';
+
+/**
+ * Matches a file path against glob or substring ignore patterns
+ * (for example: "migrations/", "*.generated.*", "fixtures/").
+ * @param {string} filePath
+ * @param {string[]} ignorePaths
+ */
+export function matchesIgnorePath(filePath, ignorePaths = []) {
+  if (!Array.isArray(ignorePaths) || ignorePaths.length === 0) return false;
+  const normalized = filePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const baseName = path.posix.basename(normalized);
+
+  for (const raw of ignorePaths) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const pattern = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    if (/[*?]/.test(pattern)) {
+      const regexStr = pattern
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*\//g, '__GLOBSTAR_SLASH__')
+        .replace(/\*\*/g, '__GLOBSTAR__')
+        .replace(/\*/g, '[^/]*')
+        .replace(/\?/g, '[^/]')
+        .replace(/__GLOBSTAR_SLASH__/g, '(?:.+/)?')
+        .replace(/__GLOBSTAR__/g, '.*');
+      const regex = new RegExp(`^${regexStr}$`, 'i');
+      if (regex.test(normalized) || (!pattern.includes('/') && regex.test(baseName))) {
+        return true;
+      }
+    } else if (normalized.toLowerCase().includes(pattern.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Loads optional .governance/config.json (or explicit --config path).
+ * @param {string | null} [configPath]
+ */
+export function loadGovernanceConfig(configPath = null) {
+  const isExplicit = Boolean(configPath);
+  const resolved = path.resolve(configPath || DEFAULT_CONFIG_PATH);
+  if (!fs.existsSync(resolved)) {
+    if (isExplicit) {
+      throw new Error(`Governance config not found: ${resolved}`);
+    }
+    return { ignorePaths: [], maxDiffLines: null, configSource: null };
+  }
+  const raw = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  return {
+    ignorePaths: Array.isArray(raw.ignorePaths)
+      ? raw.ignorePaths.filter((p) => typeof p === 'string' && p.trim().length > 0)
+      : [],
+    maxDiffLines:
+      typeof raw.maxDiffLines === 'number' && Number.isFinite(raw.maxDiffLines) && raw.maxDiffLines > 0
+        ? raw.maxDiffLines
+        : null,
+    configSource: configPath || DEFAULT_CONFIG_PATH,
+  };
+}
+
+/**
+ * Checks whether PR_LABELS contains the configured audited override label.
+ * Accepts comma/newline-separated strings or a JSON array of label names.
+ * @param {string} prLabelsRaw
+ * @param {string} overrideLabel
+ */
+export function hasOverrideLabel(prLabelsRaw, overrideLabel = DEFAULT_OVERRIDE_LABEL) {
+  if (!prLabelsRaw || !overrideLabel) return false;
+  const target = overrideLabel.trim().toLowerCase();
+  if (!target) return false;
+
+  let labels = [];
+  const trimmed = prLabelsRaw.trim();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        labels = parsed.map((item) => (typeof item === 'string' ? item : item?.name ?? ''));
+      }
+    } catch {
+      labels = trimmed.split(/[,\n]/);
+    }
+  } else {
+    labels = trimmed.split(/[,\n]/);
+  }
+
+  return labels.some((label) => label.trim().toLowerCase() === target);
+}
+
 /**
  * Checks a unified git diff for anti-weed violations and diff size limits.
  * @param {string} patch
- * @param {{ maxDiffLines?: number }} [options]
+ * @param {{ maxDiffLines?: number, ignorePaths?: string[] }} [options]
  */
 export function checkAntiWeedDiff(patch, options = {}) {
   const maxDiffLines =
     typeof options.maxDiffLines === 'number' && Number.isFinite(options.maxDiffLines)
       ? options.maxDiffLines
       : 250;
+  const ignorePaths = Array.isArray(options.ignorePaths) ? options.ignorePaths : [];
 
   const violations = [];
   const files = [];
+  const ignoredFiles = [];
   let additions = 0;
   let deletions = 0;
 
@@ -50,6 +144,7 @@ export function checkAntiWeedDiff(patch, options = {}) {
       deletions: 0,
       totalLines: 0,
       files: [],
+      ignoredFiles: [],
       violations: [],
     };
   }
@@ -61,9 +156,12 @@ export function checkAntiWeedDiff(patch, options = {}) {
     const header = lines[0] ?? '';
     const match = header.match(/a\/(.+?)\s+b\/(.+)/);
     const filePath = match?.[2] ?? match?.[1] ?? '(unknown)';
-    const isNoisy = NOISY_DIFF_FILE_PATTERN.test(filePath);
+    const isIgnored = matchesIgnorePath(filePath, ignorePaths);
+    const isNoisy = NOISY_DIFF_FILE_PATTERN.test(filePath) || isIgnored;
 
-    if (!isNoisy) {
+    if (isIgnored) {
+      ignoredFiles.push(filePath);
+    } else if (!isNoisy) {
       files.push(filePath);
     }
 
@@ -165,15 +263,23 @@ export function checkAntiWeedDiff(patch, options = {}) {
     deletions,
     totalLines,
     files,
+    ignoredFiles,
     violations,
   };
 }
 
 function parseArgs(argv) {
+  const envMaxDiff = process.env.MAX_DIFF_LINES
+    ? Number.parseInt(process.env.MAX_DIFF_LINES, 10)
+    : null;
   const args = {
     base: process.env.BASE_REF || 'origin/main',
     diffFile: null,
-    maxDiffLines: Number.parseInt(process.env.MAX_DIFF_LINES || '250', 10),
+    config: process.env.GOVERNANCE_CONFIG_PATH || null,
+    maxDiffLines: Number.isFinite(envMaxDiff) ? envMaxDiff : null,
+    warnOnly: process.env.WARN_ONLY === 'true',
+    overrideLabel: process.env.GOVERNANCE_OVERRIDE_LABEL || DEFAULT_OVERRIDE_LABEL,
+    prLabels: process.env.PR_LABELS || '',
     json: false,
   };
 
@@ -183,8 +289,14 @@ function parseArgs(argv) {
       args.base = argv[++i];
     } else if (token === '--diff-file' && argv[i + 1]) {
       args.diffFile = argv[++i];
+    } else if (token === '--config' && argv[i + 1]) {
+      args.config = argv[++i];
     } else if (token === '--max-diff-lines' && argv[i + 1]) {
       args.maxDiffLines = Number.parseInt(argv[++i], 10);
+    } else if (token === '--warn-only') {
+      args.warnOnly = true;
+    } else if (token === '--override-label' && argv[i + 1]) {
+      args.overrideLabel = argv[++i];
     } else if (token === '--json') {
       args.json = true;
     }
@@ -211,7 +323,13 @@ function readDiff(args) {
 }
 
 function formatSummaryMarkdown(result) {
-  const status = result.passed ? 'PASS' : 'FAIL';
+  const status = result.passed
+    ? 'PASS'
+    : result.overridden
+      ? 'OVERRIDDEN'
+      : result.warnOnly
+        ? 'WARN-ONLY'
+        : 'FAIL';
   const lines = [
     `### Anti-Weed Guardrails: ${status}`,
     '',
@@ -219,6 +337,12 @@ function formatSummaryMarkdown(result) {
     `- Files checked: \`${result.filesChanged}\``,
     `- Violations: \`${result.violations.length}\``,
   ];
+  if (result.overridden) {
+    lines.push(`- Audited override: \`${result.overrideLabel}\``);
+  }
+  if (result.warnOnly && !result.passed) {
+    lines.push('- Rollout mode: `--warn-only` (exit 0)');
+  }
 
   if (result.violations.length > 0) {
     lines.push('', '| File | Line | Rule | Detail |', '|---|---:|---|---|');
@@ -232,8 +356,20 @@ function formatSummaryMarkdown(result) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  const config = loadGovernanceConfig(args.config);
+  const maxDiffLines = args.maxDiffLines ?? config.maxDiffLines ?? 250;
   const patch = readDiff(args);
-  const result = checkAntiWeedDiff(patch, { maxDiffLines: args.maxDiffLines });
+  const rawResult = checkAntiWeedDiff(patch, {
+    maxDiffLines,
+    ignorePaths: config.ignorePaths,
+  });
+  const overridden = !rawResult.passed && hasOverrideLabel(args.prLabels, args.overrideLabel);
+  const result = {
+    ...rawResult,
+    warnOnly: args.warnOnly,
+    overridden,
+    overrideLabel: overridden ? args.overrideLabel : null,
+  };
 
   if (process.env.GITHUB_STEP_SUMMARY) {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatSummaryMarkdown(result), 'utf8');
@@ -246,16 +382,33 @@ function main() {
       `Anti-Weed Guardrails PASSED (${result.filesChanged} file(s), ${result.totalLines}/${result.maxDiffLines} lines, 0 violations).`
     );
   } else {
+    const headerPrefix = result.overridden
+      ? 'Anti-Weed Guardrails OVERRIDDEN'
+      : result.warnOnly
+        ? 'Anti-Weed Guardrails WARN-ONLY'
+        : 'Anti-Weed Guardrails FAILED';
     console.error(
-      `Anti-Weed Guardrails FAILED (${result.violations.length} violation(s), ${result.totalLines}/${result.maxDiffLines} lines):`
+      `${headerPrefix} (${result.violations.length} violation(s), ${result.totalLines}/${result.maxDiffLines} lines):`
     );
     for (const v of result.violations) {
       const loc = v.line > 0 ? `${v.file}:${v.line}` : v.file;
       console.error(`- ${loc} [${v.rule}] ${v.message}: ${v.snippet}`);
     }
+    if (result.overridden) {
+      console.warn(
+        `AUDIT OVERRIDE: Bypassing ${result.violations.length} Anti-Weed violation(s) due to label "${result.overrideLabel}".`
+      );
+    } else if (result.warnOnly) {
+      console.warn(
+        `WARN-ONLY: Exited 0 despite ${result.violations.length} Anti-Weed violation(s).`
+      );
+    }
   }
 
-  process.exit(result.passed ? 0 : 1);
+  if (result.passed || result.overridden || result.warnOnly) {
+    process.exit(0);
+  }
+  process.exit(1);
 }
 
 const isMain =

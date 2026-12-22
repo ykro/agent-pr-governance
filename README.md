@@ -76,7 +76,21 @@ Adopt one block or all four. Each block ships as a standalone `.mjs` script with
 | [`03-risk-router`](blocks/03-risk-router/) | `$0` | `<1s` | Classifies PRs into `tier0_low`, `tier1_standard`, or `tier2_critical` (2 reviewers required, auto-merge disabled) via `.governance/risk-rules.json` | Copy [`workflow.example.yml`](blocks/03-risk-router/workflow.example.yml) |
 | [`04-hybrid-judge-cascade`](blocks/04-hybrid-judge-cascade/) | `$0.0080` -> `$0.0115` | `~8–9s` | Skips `<40`-line trivial diffs, runs `Gemini Helium` (`gemini-helium`) first, escalates to `Claude Sonnet 5.5` (`claude-sonnet-5-5`) on failure or critical risk, enforces Cross-Family Guard, a 5-nit cap, fail-closed policy, and direct Gemini/Anthropic APIs | Copy [`workflow.example.yml`](blocks/04-hybrid-judge-cascade/workflow.example.yml) |
 
+> **Key terms:** **Cross-family** means the judge runs on a different model provider than the coding agent so a model never grades its own blind spots. **Fail-closed** means any judge timeout, API error, or malformed JSON response exits `1` and blocks the PR rather than letting it pass silently.
+
 ### 2-Minute GitHub Actions Install
+
+First, download the standalone `.mjs` scripts into `.github/scripts/`:
+
+```bash
+mkdir -p .github/scripts && \
+  curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/01-anti-weed/check-guardrails.mjs -o .github/scripts/check-guardrails.mjs && \
+  curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/02-untouchable-tests/check-untouchable-tests.mjs -o .github/scripts/check-untouchable-tests.mjs && \
+  curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/03-risk-router/route-pr-risk.mjs -o .github/scripts/route-pr-risk.mjs && \
+  curl -sSL https://raw.githubusercontent.com/ykro/agent-pr-governance/main/blocks/04-hybrid-judge-cascade/judge-pr.mjs -o .github/scripts/judge-pr.mjs
+```
+
+Then add the steps you want to your GitHub Actions workflow (or copy the full `workflow.example.yml` from each block, including Block 04's sticky PR comment step):
 
 **Block 01 — Anti-Weed (`$0`)** ([docs](blocks/01-anti-weed/README.md))
 ```yaml
@@ -104,6 +118,24 @@ Adopt one block or all four. Each block ships as a standalone `.mjs` script with
     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
   run: node .github/scripts/judge-pr.mjs --base origin/${{ github.base_ref }} --coder-model "${{ vars.CODER_MODEL || 'anthropic/claude-sonnet-5-5' }}"
 ```
+
+---
+
+## Safe Rollout & Enterprise Security
+
+Roll these gates out without disrupting active feature branches or leaking proprietary code:
+
+- **Week-1 shadow mode (`--warn-only`):** Pass `--warn-only` to Blocks 01 and 02 during your first week. Both scripts print every violation in CI logs and step summaries while exiting `0` so your team can calibrate thresholds before enforcing hard blocks.
+- **Path ignores and line limits (`.governance/config.json`):** Add an optional `.governance/config.json` (or pass `--config <path>`) to skip generated code, database migrations, or test fixtures and tune `maxDiffLines`:
+  ```json
+  {
+    "ignorePaths": ["migrations/", "*.generated.*", "fixtures/"],
+    "maxDiffLines": 300
+  }
+  ```
+- **Audited emergency bypass (`governance:override`):** For urgent hotfixes or large schema migrations, pass `PR_LABELS: ${{ toJson(github.event.pull_request.labels.*.name) }}` to Blocks 01 and 02. Applying the `governance:override` label (configurable via `--override-label`) logs an explicit `AUDIT OVERRIDE` line and exits `0`.
+- **Proprietary diffs & zero data retention:** Blocks 01–03 run locally with zero outbound network calls. For Block 04, set `LITELLM_BASE_URL` and `LITELLM_API_KEY` to route diffs through your own Vertex AI, AWS Bedrock, or Zero Data Retention (ZDR) LiteLLM proxy instead of direct consumer APIs.
+- **Language scope today:** Blocks 01 and 02 target TypeScript and JavaScript diffs (`@ts-*`, `eslint-disable`, JS/TS SQL template literals, and Jest/Vitest/Node test syntax). Blocks 03 and 04 work on any language diff.
 
 ---
 

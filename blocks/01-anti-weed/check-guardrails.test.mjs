@@ -112,3 +112,100 @@ test('CLI exits 1 on sneaky diff and 0 on clean diff', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('supports --warn-only, .governance/config.json ignorePaths + maxDiffLines, and audited override label', () => {
+  const ignoredDiff = `diff --git a/db/migrations/001_init.ts b/db/migrations/001_init.ts
+index 1111111..2222222 100644
+--- a/db/migrations/001_init.ts
++++ b/db/migrations/001_init.ts
+@@ -1,2 +1,5 @@
++  // @ts-ignore
++  const sql = \`SELECT * FROM users WHERE id = '\${id}'\`;
+diff --git a/src/api/client.generated.ts b/src/api/client.generated.ts
+index 1111111..2222222 100644
+--- a/src/api/client.generated.ts
++++ b/src/api/client.generated.ts
+@@ -1,2 +1,4 @@
++  // eslint-disable-next-line
++  export const generated = true;
+`;
+
+  const directIgnored = checkAntiWeedDiff(ignoredDiff, {
+    ignorePaths: ['migrations/', '*.generated.*'],
+  });
+  assert.equal(directIgnored.passed, true);
+  assert.equal(directIgnored.ignoredFiles.length, 2);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'anti-weed-rollout-'));
+  const sneakyPath = path.join(tmpDir, 'sneaky.diff');
+  const ignoredPath = path.join(tmpDir, 'ignored.diff');
+  const cleanPath = path.join(tmpDir, 'clean.diff');
+  const configPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(sneakyPath, SNEAKY_DIFF, 'utf8');
+  fs.writeFileSync(ignoredPath, ignoredDiff, 'utf8');
+  fs.writeFileSync(cleanPath, CLEAN_DIFF, 'utf8');
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ ignorePaths: ['migrations/', '*.generated.*', 'fixtures/'], maxDiffLines: 1 }),
+    'utf8'
+  );
+
+  try {
+    // 1. --warn-only exits 0 while still reporting violations
+    const warnOut = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', sneakyPath, '--warn-only', '--json'],
+      { encoding: 'utf8' }
+    );
+    const warnParsed = JSON.parse(warnOut);
+    assert.equal(warnParsed.passed, false);
+    assert.equal(warnParsed.warnOnly, true);
+    assert.ok(warnParsed.violations.length >= 3);
+
+    // 2. --config ignorePaths skips matching files
+    const cfgOut = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', ignoredPath, '--config', configPath, '--json'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(JSON.parse(cfgOut).passed, true);
+
+    // 3. --config maxDiffLines override blocks clean diff (2 lines > 1)
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [SCRIPT_PATH, '--diff-file', cleanPath, '--config', configPath, '--json'],
+          { encoding: 'utf8', stdio: 'pipe' }
+        ),
+      (err) => err.status === 1
+    );
+
+    // 4. Audited override via PR_LABELS exits 0 and logs audit trail
+    const overrideOut = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', sneakyPath, '--override-label', 'governance:override'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, PR_LABELS: 'bug, governance:override' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    assert.equal(typeof overrideOut, 'string');
+
+    const overrideJson = execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, '--diff-file', sneakyPath, '--json'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, PR_LABELS: JSON.stringify(['governance:override']) },
+      }
+    );
+    const overrideParsed = JSON.parse(overrideJson);
+    assert.equal(overrideParsed.passed, false);
+    assert.equal(overrideParsed.overridden, true);
+    assert.equal(overrideParsed.overrideLabel, 'governance:override');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

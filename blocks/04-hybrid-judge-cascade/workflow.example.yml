@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   hybrid-judge:
@@ -33,6 +34,8 @@ jobs:
             --json
 
       - name: Run Hybrid Judge Cascade
+        id: judge
+        continue-on-error: true
         env:
           BASE_REF: ${{ github.base_ref }}
           RISK_TIER: ${{ steps.risk.outputs.risk_tier }}
@@ -40,6 +43,68 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           PR_SPEC: ${{ github.event.pull_request.title }}
         run: |
+          set +e
           node .github/scripts/judge-pr.mjs \
             --base "origin/$BASE_REF" \
-            --risk-tier "$RISK_TIER"
+            --risk-tier "$RISK_TIER" \
+            --json > judge-result.json
+          EXIT_CODE=$?
+          echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+          exit "$EXIT_CODE"
+
+      - name: Post or Update Sticky PR Comment
+        if: always() && hashFiles('judge-result.json') != ''
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs');
+            const marker = '<!-- agent-pr-governance:hybrid-judge -->';
+            const result = JSON.parse(fs.readFileSync('judge-result.json', 'utf8'));
+            const status = result.pass ? 'PASS' : 'FAIL';
+            const lines = [
+              marker,
+              `### Hybrid Judge Cascade: ${status} (${result.score}/100)`,
+              '',
+              `- **Model path**: \`${result.judgeModel}\` (\`${result.stage}\`)`,
+              `- **Cost**: \`$${result.cost.totalUsd.toFixed(6)}\` (L1: \`$${result.cost.l1Usd.toFixed(6)}\`, L2: \`$${result.cost.l2Usd.toFixed(6)}\`)`,
+              `- **Cross-Family Guard**: \`${result.crossFamily.compliant ? 'COMPLIANT' : 'WARNING'}\``,
+              `- **Summary**: ${result.summary}`,
+            ];
+            if (result.diffTruncated) {
+              lines.push('- **Truncation**: Diff exceeded 12,000 chars; Senior Judge escalation enforced.');
+            }
+            if (result.crossFamily.warning) {
+              lines.push(`- **Warning**: ${result.crossFamily.warning}`);
+            }
+            if (Array.isArray(result.checks) && result.checks.length > 0) {
+              lines.push('', '#### Findings (max 5)', '');
+              for (const c of result.checks) {
+                lines.push(`- [${c.passed ? 'PASS' : 'FAIL'}] **${c.name}**: ${c.detail}`);
+              }
+            }
+            const body = lines.join('\n');
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Enforce Judge Verdict
+        if: steps.judge.outputs.exit_code != '0'
+        run: exit 1
